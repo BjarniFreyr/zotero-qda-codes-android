@@ -146,7 +146,7 @@ export class ZoteroApiClient {
     return { items, lastVersion };
   }
 
-  async syncLibrary(libraryKey, existingCache = null, onStatus = null) {
+  async syncLibrary(libraryKey, existingCache = null, onStatus = null, prefix = "cod:") {
     const since = existingCache?.lastVersion || 0;
     const isIncremental = since > 0;
 
@@ -255,16 +255,22 @@ export class ZoteroApiClient {
       for (const w of fetchedWorks) worksMap.set(w.key, w);
     }
 
-    // 5. Fetch all tags in the library (so cod: tags on non-annotation items, such as a codebook item/note, also appear)
-    if (onStatus) onStatus("Carregando tags da biblioteca...");
+    // 5. Fetch library tags filtered by prefix (?q=cod:) so tags on non-annotation items
+    // (such as a codebook item/note) load in 1-2 fast requests instead of paginating thousands of unrelated tags
+    if (onStatus) onStatus(`Carregando tags (${prefix})...`);
     let libraryTags = existingCache?.libraryTags || [];
+    const qParam = prefix ? `?q=${encodeURIComponent(prefix)}` : "";
     try {
-      const { items: rawTags } = await this.fetchAllPages(`/${libraryKey}/tags`);
+      let { items: rawTags } = await this.fetchAllPages(`/${libraryKey}/tags${qParam}`);
+      if (!rawTags.length && qParam) {
+        const fallback = await this.fetchAllPages(`/${libraryKey}/items/tags${qParam}`);
+        rawTags = fallback.items;
+      }
       libraryTags = rawTags
         .map((t) => (typeof t === "string" ? t : t?.tag))
         .filter(Boolean);
-    } catch {
-      // Keep previously cached tags if /tags temporarily fails
+    } catch (e) {
+      console.warn("Failed to fetch library /tags:", e);
     }
 
     const lastVersion = Math.max(since, colVer, annVer);

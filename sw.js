@@ -1,4 +1,4 @@
-const CACHE_NAME = "qda-codes-android-v3";
+const CACHE_NAME = "qda-codes-android-v4";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -30,13 +30,12 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  // Never intercept Zotero API requests
   if (url.origin !== self.location.origin) return;
   if (event.request.method !== "GET") return;
 
-  // Network-first with offline cache fallback so GitHub Pages updates arrive immediately
+  // Network-first with no-cache revalidation so GitHub Pages updates arrive immediately
   event.respondWith(
-    fetch(event.request)
+    fetch(event.request, { cache: "no-cache" })
       .then((response) => {
         if (response && response.status === 200) {
           const copy = response.clone();

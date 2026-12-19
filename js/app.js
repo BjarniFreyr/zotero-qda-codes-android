@@ -510,7 +510,8 @@ async function performSync({ full = false, silent = false } = {}) {
       full ? null : state.cache,
       (msg) => {
         if (!silent) $("sync-banner-text").textContent = msg;
-      }
+      },
+      prefix()
     );
 
     reapplyOutboxToCache(record);
@@ -521,7 +522,7 @@ async function performSync({ full = false, silent = false } = {}) {
     renderHeader();
 
     if (!silent) {
-      showToast(`Sincronizado (${record.annotations.length} anotações)`);
+      showToast(`Sincronizado (${record.annotations.length} anotações · ${allCodes().length} códigos)`);
     } else if (changedAnnotationCount > 0) {
       showToast(
         changedAnnotationCount === 1
@@ -1768,7 +1769,8 @@ function openSettings() {
     ? new Date(state.cache.lastSyncAt).toLocaleString("pt-BR")
     : "nunca";
   const pending = countOutboxItems(state.outbox);
-  $("set-sync-info").textContent = `Último sync: ${lastSync} · Versão: ${state.cache?.lastVersion || 0} · Pendências offline: ${pending}`;
+  const libTagCount = libraryCodeTags().length;
+  $("set-sync-info").textContent = `App v4 · Tags "${prefix()}" na biblioteca: ${libTagCount} · Último sync: ${lastSync} · Pendências: ${pending}`;
 
   $("settings-backdrop").classList.remove("hidden");
 }
@@ -2088,7 +2090,13 @@ async function init() {
   wireEvents();
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    let reloading = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (reloading) return;
+      reloading = true;
+      window.location.reload();
+    });
+    navigator.serviceWorker.register("./sw.js").then((reg) => reg.update()).catch(() => {});
   }
 
   if ((state.settings.apiKey || state.settings.demoMode) && state.settings.activeLibraryKey) {

@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#1e293b" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>QDA Codes — Zotero</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <!-- Top App Bar -->
+  <header class="app-header">
+    <div class="header-left">
+      <img src="./icons/icon.svg" alt="" class="app-logo" />
+      <div class="header-titles">
+        <h1 class="app-title">QDA Codes</h1>
+        <span id="header-subtitle" class="app-subtitle">Não conectado</span>
+      </div>
+    </div>
+    <div class="header-actions">
+      <button id="btn-sync" class="icon-btn" title="Sincronizar com Zotero" aria-label="Sincronizar">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+          <path d="M3 3v5h5"/>
+          <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/>
+          <path d="M16 16h5v5"/>
+        </svg>
+      </button>
+      <button id="btn-settings" class="icon-btn" title="Configurações" aria-label="Configurações">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- Sync progress banner -->
+  <div id="sync-banner" class="sync-banner hidden" role="status">
+    <span class="spinner"></span>
+    <span id="sync-banner-text">Sincronizando...</span>
+  </div>
+
+  <!-- Setup / Onboarding View (shown when not connected) -->
+  <main id="setup-view" class="setup-view hidden">
+    <div class="setup-card">
+      <img src="./icons/icon.svg" alt="" class="setup-logo" />
+      <h2>Conectar ao Zotero</h2>
+      <p class="muted">
+        Este app companheiro lê e aplica tags de código (<code>cod:</code>) nas suas anotações do Zotero pela API oficial, mantendo compatibilidade total com o plugin <strong>QDA Codes</strong> de desktop.
+      </p>
+
+      <label class="field-label" for="setup-api-key">Zotero API Key</label>
+      <input id="setup-api-key" type="password" class="text-input" placeholder="Cole sua chave da API do Zotero" autocomplete="off" />
+      <p class="field-hint">
+        Gere uma chave em <a href="https://www.zotero.org/settings/keys/new" target="_blank" rel="noopener">zotero.org/settings/keys/new</a> marcando <strong>Allow library access</strong> e <strong>Allow write access</strong>. A chave fica salva apenas neste aparelho.
+      </p>
+
+      <div id="setup-error" class="error-box hidden"></div>
+
+      <div class="setup-buttons">
+        <button id="btn-setup-connect" class="btn btn-primary btn-full">Conectar e sincronizar</button>
+        <button id="btn-setup-demo" class="btn btn-secondary btn-full">Testar no modo demonstração</button>
+      </div>
+    </div>
+  </main>
+
+  <!-- Main Workspace -->
+  <main id="main-app" class="main-app hidden">
+    <!-- Selection Bulk Action Bar (appears when annotations are selected) -->
+    <div id="selection-bar" class="selection-bar hidden">
+      <div class="selection-bar-left">
+        <button id="btn-sel-clear" class="icon-btn small" aria-label="Limpar seleção">✕</button>
+        <span id="selection-count">0 selecionadas</span>
+      </div>
+      <div class="selection-bar-actions">
+        <button id="btn-sel-repeat" class="btn btn-chip hidden" title="Aplicar último código">↻ Último</button>
+        <button id="btn-sel-code" class="btn btn-primary btn-sm">Codificar…</button>
+        <button id="btn-sel-copy" class="btn btn-secondary btn-sm">Copiar</button>
+        <button id="btn-sel-note" class="btn btn-secondary btn-sm">Nota</button>
+      </div>
+    </div>
+
+    <!-- TAB 1: CODIFICAR (Inbox / Recentes — Option 1 rapid coding workflow) -->
+    <section id="tab-inbox" class="tab-panel active">
+      <div class="toolbar">
+        <div class="chip-row" id="inbox-filter-chips">
+          <button class="chip active" data-filter="uncoded">Sem código <span id="badge-uncoded" class="chip-badge">0</span></button>
+          <button class="chip" data-filter="recent">Todas recentes</button>
+          <button class="chip" data-filter="coded">Já codificadas</button>
+        </div>
+        <div class="toolbar-row">
+          <select id="inbox-doc-filter" class="select-input" aria-label="Filtrar por documento">
+            <option value="">Todos os documentos</option>
+          </select>
+          <button id="btn-inbox-select-all" class="btn btn-ghost btn-sm">Selecionar</button>
+        </div>
+        <div id="repeat-quickbar" class="repeat-quickbar hidden">
+          <span class="repeat-label">Último código:</span>
+          <strong id="repeat-code-name"></strong>
+          <span class="repeat-hint">Toque no ícone ↻ em qualquer cartão para aplicar</span>
+        </div>
+      </div>
+      <div id="inbox-list" class="card-list"></div>
+    </section>
+
+    <!-- TAB 2: CÓDIGOS (Hierarchical Code Tree) -->
+    <section id="tab-codes" class="tab-panel">
+      <div class="toolbar">
+        <div class="toolbar-row">
+          <input id="code-tree-filter" type="search" class="text-input" placeholder="Filtrar árvore de códigos…" />
+          <button id="btn-new-code" class="btn btn-primary btn-sm">+ Novo</button>
+        </div>
+        <div class="toolbar-row compact">
+          <button id="btn-tree-expand" class="btn btn-ghost btn-xs">Expandir</button>
+          <button id="btn-tree-collapse" class="btn btn-ghost btn-xs">Recolher</button>
+          <label class="toggle-inline">
+            <input id="chk-hide-empty" type="checkbox" />
+            <span>Ocultar vazios</span>
+          </label>
+          <button id="btn-forget-unused" class="btn btn-ghost btn-xs hidden"></button>
+        </div>
+        <div id="active-codes-bar" class="active-filter-bar hidden">
+          <span id="active-codes-summary"></span>
+          <div class="inline-actions">
+            <button id="btn-view-selected-segments" class="btn btn-primary btn-xs">Ver segmentos</button>
+            <button id="btn-clear-selected-codes" class="btn btn-ghost btn-xs">Limpar</button>
+          </div>
+        </div>
+      </div>
+      <div id="code-tree-container" class="tree-container"></div>
+    </section>
+
+    <!-- TAB 3: DOCUMENTOS (Scope & MAXQDA-style document activation) -->
+    <section id="tab-docs" class="tab-panel">
+      <div class="toolbar">
+        <div class="toolbar-row">
+          <select id="scope-select" class="select-input" aria-label="Escopo">
+            <option value="">Escopo: Toda a biblioteca</option>
+          </select>
+        </div>
+        <div class="toolbar-row">
+          <input id="doc-filter-input" type="search" class="text-input" placeholder="Filtrar documentos…" />
+          <button id="btn-docs-all" class="btn btn-ghost btn-xs">Todos</button>
+          <button id="btn-docs-none" class="btn btn-ghost btn-xs">Nenhum</button>
+        </div>
+        <div id="active-docs-hint" class="muted-banner">
+          Toque em documentos para ativá-los (estilo MAXQDA). Sem nenhum ativo, todos entram na contagem.
+        </div>
+      </div>
+      <div id="docs-list" class="doc-list"></div>
+    </section>
+
+    <!-- TAB 4: SEGMENTOS (Retrieved coded segments, search, copy, create note) -->
+    <section id="tab-segments" class="tab-panel">
+      <div class="toolbar">
+        <div class="toolbar-row">
+          <input id="segment-search" type="search" class="text-input" placeholder='Buscar texto, "frase exata", -excluir, a OR b…' />
+        </div>
+        <div class="toolbar-row compact">
+          <label class="toggle-inline">
+            <input id="chk-include-subcodes" type="checkbox" checked />
+            <span>Incluir subcódigos</span>
+          </label>
+          <span id="segments-count" class="count-pill">0 segmentos</span>
+          <div class="inline-actions">
+            <button id="btn-seg-copy-all" class="btn btn-ghost btn-xs">Copiar</button>
+            <button id="btn-seg-note-all" class="btn btn-ghost btn-xs">Criar nota</button>
+          </div>
+        </div>
+        <div id="segments-context-chips" class="chip-row compact"></div>
+      </div>
+      <div id="segments-list" class="card-list"></div>
+    </section>
+  </main>
+
+  <!-- Bottom Navigation Bar -->
+  <nav id="bottom-nav" class="bottom-nav hidden" aria-label="Navegação principal">
+    <button class="nav-item active" data-tab="tab-inbox">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+      <span>Codificar</span>
+    </button>
+    <button class="nav-item" data-tab="tab-codes">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>
+      <span>Códigos</span>
+    </button>
+    <button class="nav-item" data-tab="tab-docs">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+      <span>Docs</span>
+    </button>
+    <button class="nav-item" data-tab="tab-segments">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+      <span>Segmentos</span>
+    </button>
+  </nav>
+
+  <!-- Hierarchical Code Picker Bottom Sheet -->
+  <div id="picker-backdrop" class="sheet-backdrop hidden">
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="picker-title">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <div>
+          <h3 id="picker-title">Codificar anotação</h3>
+          <span id="picker-subtitle" class="muted small"></span>
+        </div>
+        <button id="btn-picker-close" class="btn btn-primary btn-sm">Concluir</button>
+      </div>
+
+      <div class="sheet-search-wrap">
+        <input id="picker-search" type="search" class="text-input" placeholder="Buscar ou criar código (use / para subcódigos)…" autocomplete="off" />
+      </div>
+
+      <div id="picker-recent" class="picker-recent hidden"></div>
+      <div id="picker-breadcrumb" class="picker-breadcrumb hidden"></div>
+      <div id="picker-list" class="picker-list"></div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settings-backdrop" class="sheet-backdrop hidden">
+    <div class="sheet settings-sheet" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h3 id="settings-title">Configurações</h3>
+        <button id="btn-settings-close" class="icon-btn small" aria-label="Fechar">✕</button>
+      </div>
+      <div class="sheet-body">
+        <div class="form-group">
+          <label class="field-label" for="set-library">Biblioteca ativa</label>
+          <select id="set-library" class="select-input"></select>
+        </div>
+
+        <div class="form-group">
+          <label class="field-label" for="set-prefix">Prefixo dos códigos</label>
+          <input id="set-prefix" type="text" class="text-input" value="cod:" />
+          <p class="field-hint">Padrão <code>cod:</code> — igual ao plugin de desktop. Alterar o prefixo não renomeia tags existentes.</p>
+        </div>
+
+        <div class="form-group">
+          <label class="field-label" for="set-theme">Tema</label>
+          <select id="set-theme" class="select-input">
+            <option value="auto">Automático (sistema)</option>
+            <option value="light">Claro</option>
+            <option value="dark">Escuro</option>
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label class="field-label">Sincronização</label>
+          <p id="set-sync-info" class="field-hint"></p>
+          <div class="inline-actions wrap">
+            <button id="btn-full-resync" class="btn btn-secondary btn-sm">Ressincronizar tudo</button>
+            <button id="btn-disconnect" class="btn btn-danger btn-sm">Desconectar conta</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rename / New Code Modal -->
+  <div id="prompt-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card" role="dialog" aria-modal="true">
+      <h3 id="prompt-title">Renomear código</h3>
+      <p id="prompt-desc" class="muted small"></p>
+      <input id="prompt-input" type="text" class="text-input" />
+      <div class="modal-actions">
+        <button id="btn-prompt-cancel" class="btn btn-ghost">Cancelar</button>
+        <button id="btn-prompt-ok" class="btn btn-primary">Confirmar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

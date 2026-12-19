@@ -1,14 +1,14 @@
 {
   "name": "QDA Codes — Zotero Companion",
   "short_name": "QDA Codes",
-  "description": "Codificação qualitativa (QDA) de anotações do Zotero para Android, compatível com o plugin QDA Codes de desktop.",
+  "description": "Qualitative data analysis (QDA) coding for Zotero annotations on Android, compatible with the desktop QDA Codes plugin.",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
   "orientation": "any",
   "background_color": "#0f172a",
   "theme_color": "#1e293b",
-  "lang": "pt-BR",
+  "lang": "en",
   "categories": ["education", "productivity"],
   "icons": [
     {

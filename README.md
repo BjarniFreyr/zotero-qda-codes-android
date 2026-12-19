@@ -1,44 +1,50 @@
-# QDA Codes — Companion App para Android (PWA)
+# QDA Codes — Android Companion App (PWA)
 
-Aplicativo companheiro para **Android** (e navegador) inspirado no plugin **QDA Codes** de desktop (`plugin_zotero`), projetado para trabalhar junto com o app oficial do **Zotero para Android**.
+A mobile-first companion app for **Android** (phones, tablets, and browsers) built to pair with the official **Zotero for Android** app and stay 100% compatible with the desktop **QDA Codes** Zotero plugin (`zotero-qda-codes`).
 
-Como o Zotero para Android não aceita plugins, este app interage diretamente com a sua biblioteca pela **Zotero Web API v3**, lendo e aplicando exatamente as mesmas tags de código (`cod:tema/subtema`) nas anotações nativas do Zotero. Tudo o que você codificar aqui aparece automaticamente no Zotero do PC (e vice-versa).
+Because Zotero for Android does not support plugins, this app connects directly to your library through the **Zotero Web API v3** and reads/writes standard Zotero tags starting with `cod:` (e.g. `cod:theme/subtheme`) on native Zotero annotations. Everything you code on Android syncs automatically to Zotero desktop — and vice versa.
 
-## Recursos implementados
+## Features
 
-- **Aba Codificar (fluxo rápido pós-leitura):** lista as anotações mais recentes e filtra por **Sem código**, **Todas recentes** ou **Já codificadas**, além de filtrar por documento. Inclui botão **↻** em cada cartão para reaplicar o último código com um toque (equivalente móvel ao `Ctrl+Shift+D`) e seleção múltipla para codificação em lote.
-- **Seletor Hierárquico de Códigos (Bottom Sheet):** navegação por níveis (`/`), busca sem acentos em todos os níveis, criação imediata de novos códigos/subcódigos respeitando a convenção de espaço da sua biblioteca (`cod: tema` ou `cod:tema`), chips de códigos recentes e marcação tri-estado (`✓` todos, `–` alguns, vazio).
-- **Aba Códigos (Árvore QDA):** árvore hierárquica com contagem única de segmentos (incluindo subcódigos), filtro, expandir/recolher, ocultar vazios, renomear/mover/fundir códigos em toda a biblioteca e esquecer códigos sem uso do codebook.
-- **Aba Docs (Ativação estilo MAXQDA):** escopo por biblioteca inteira ou coleção (com subcoleções) e ativação individual de documentos filtrando a árvore de códigos e os segmentos.
-- **Aba Segmentos:** recuperação de segmentos agrupados por obra (Autor, Ano, Título), busca booleana compatível com o plugin de desktop (`"frase exata"`, `-excluir`, `a OR b`) com destaque dos termos, cópia formatada em texto e criação de **Nota no Zotero**.
-- **Cache local e sync incremental:** armazena a biblioteca no IndexedDB do aparelho e sincroniza apenas o que mudou (`since=<versão>`).
-- **Modo Demonstração:** permite testar toda a interface antes mesmo de gerar uma API Key.
+- **Code tab (fast post-reading workflow):** lists your newest annotations with filters for **Uncoded**, **All recent**, **Coded**, and by document. Includes a 1-tap **↻** button on each card to reapply the last code used (mobile equivalent of `Ctrl+Shift+D`) and multi-select batch coding.
+- **Hierarchical Code Picker (bottom sheet):** drill-down navigation across `/` levels, accent-insensitive search across all levels, on-the-fly code/subcode creation matching your library's spacing convention (`cod: theme` or `cod:tema`), recent code chips, and tri-state checkboxes (`✓` all, `–` some, empty) with instant UI response and debounced background saving.
+- **Codes tab (QDA code tree):** hierarchical tree with unique segment counts (including subcodes), filter box, expand/collapse all, hide empty codes, rename/move/merge codes across your entire library, and forget unused codes from the local codebook. Also pulls all `cod:` tags from your library (`/tags?q=cod:`), so codes stored on a dedicated codebook item/note appear automatically even before they are applied to an annotation.
+- **Docs tab (MAXQDA-style activation):** scope by entire library or any collection (with subcollections) and activate individual documents to filter code counts and retrieved segments.
+- **Segments tab:** retrieved segments grouped by work (Author, Year, Title), boolean/phrase search (`"exact phrase"`, `-exclude`, `a OR b`) with match highlighting, formatted plain-text copy, and **Create Zotero Note** directly in your library.
+- **Full offline mode & JSON backup:** caches your library in IndexedDB, queues offline tag edits and notes in a local outbox, automatically merges version conflicts (`412`) when reconnecting, and supports exporting/importing a JSON backup.
+- **Silent auto-sync:** automatically checks for new highlights when you return to the app (ideal in split-screen with Zotero on a tablet) and on a configurable background interval using lightweight `If-Modified-Since-Version` (`304 Not Modified`) checks.
+- **Bilingual UI:** English by default, with Portuguese (`Português`) available in **Settings → Language**.
+- **Demo mode:** test the full interface immediately without an API key.
 
-## Como configurar sua API Key do Zotero
+## Setting up your Zotero API key
 
-1. Acesse a página de criação de chaves na sua conta Zotero (`zotero.org/settings/keys/new`).
-2. Dê um nome (ex.: `QDA Codes Android`).
-3. Em **Personal Library**, marque **Allow library access** e **Allow write access** (se usar grupos, marque também em *Default Group Permissions*).
-4. Salve e copie a chave gerada.
-5. Cole a chave na tela inicial do app. Ela fica salva apenas localmente no seu aparelho (o app conversa direto com `api.zotero.org`, sem servidor intermediário).
+1. Open your Zotero API keys page (`zotero.org/settings/keys/new`).
+2. Give the key a name (e.g. `QDA Codes Android`).
+3. Under **Personal Library**, enable **Allow library access** and **Allow write access** (and group permissions if you use group libraries).
+4. Save and copy the generated key.
+5. Paste it on the app's welcome screen. Your key is stored only locally on your device — the app talks directly to `api.zotero.org` with no intermediate server.
 
-## Como testar agora (PC e Android na mesma rede Wi-Fi)
+## Installing on Android (recommended)
 
-No PowerShell, dentro desta pasta:
+To install as a standalone full-screen app on Android (with home-screen icon and offline Service Worker), host the files over **HTTPS** — for example with free **GitHub Pages**:
+
+1. Push this folder to a GitHub repository.
+2. In **Settings → Pages**, enable GitHub Pages from the `main` branch (root folder).
+3. Open the published GitHub Pages URL in Chrome on your Android phone or tablet.
+4. Tap **⋮ → Install app** (or **Add to Home screen**).
+
+**Tablet tip:** open **Zotero for Android** and **QDA Codes** side-by-side in **split-screen**. Highlight passages in Zotero, tap back into QDA Codes (auto-sync pulls new highlights automatically), and apply codes with one tap.
+
+## Running locally on a PC
+
+With Node.js installed, run inside this folder:
 
 ```powershell
-.\serve.ps1
+node server.js
 ```
 
-O script exibirá o endereço local na porta `8080` para abrir diretamente no Chrome do seu celular ou tablet Android.
+It prints both the local PC address (`http://localhost:8080`) and your local Wi-Fi IP so you can test directly from an Android device on the same network.
 
-## Como instalar como aplicativo na tela inicial do Android (recomendado)
+## License
 
-Para o Chrome no Android liberar a opção **Instalar aplicativo** (tela cheia, ícone próprio e cache offline completo via Service Worker), o app precisa ser servido em **HTTPS**. O jeito mais simples e gratuito:
-
-1. Crie um repositório no GitHub e envie os arquivos desta pasta.
-2. Em **Settings → Pages**, ative o GitHub Pages na branch `main` (pasta raiz).
-3. Abra o endereço publicado do GitHub Pages no Chrome do Android.
-4. Toque no menu `⋮` → **Adicionar à tela inicial** / **Instalar aplicativo**.
-
-Dica de uso em tablet Android: abra o **Zotero para Android** e o **QDA Codes** em **tela dividida**. Destaque no Zotero, toque no botão de sincronizar (↻) no QDA Codes e aplique os códigos na aba **Codificar**.
+MIT

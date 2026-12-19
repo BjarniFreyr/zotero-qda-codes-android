@@ -64,6 +64,7 @@ export const Storage = {
         libraries: [],
         prefix: "cod:",
         theme: "auto",
+        language: "en",
         autoSyncSeconds: 20, // 0 = off, else interval in seconds
         demoMode: false,
         ...parsed
@@ -77,6 +78,7 @@ export const Storage = {
         libraries: [],
         prefix: "cod:",
         theme: "auto",
+        language: "en",
         autoSyncSeconds: 20,
         demoMode: false
       };

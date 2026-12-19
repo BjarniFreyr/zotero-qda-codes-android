@@ -1,9 +1,10 @@
-const CACHE_NAME = "qda-codes-android-v4";
+const CACHE_NAME = "qda-codes-android-v5";
 const APP_SHELL = [
   "./",
   "./index.html",
   "./manifest.webmanifest",
   "./css/styles.css",
+  "./js/i18n.js",
   "./js/storage.js",
   "./js/qda-core.js",
   "./js/zotero-api.js",
@@ -33,7 +34,6 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (event.request.method !== "GET") return;
 
-  // Network-first with no-cache revalidation so GitHub Pages updates arrive immediately
   event.respondWith(
     fetch(event.request, { cache: "no-cache" })
       .then((response) => {

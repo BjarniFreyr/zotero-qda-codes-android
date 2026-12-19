@@ -1,9 +1,10 @@
 // QDA Codes Android — Main Application Controller
-// v2: Offline Outbox + Auto-sync (304) + Instant Surgical Picker & Debounced Flush + Pagination
+// v5: English default + Portuguese i18n, library /tags?q=prefix, offline outbox, silent auto-sync (304), instant picker
 
 import { Storage, emptyOutbox, countOutboxItems } from "./storage.js";
 import { ZoteroApiClient } from "./zotero-api.js";
 import { createDemoLibrary } from "./demo-data.js";
+import { t, setLanguage, getLanguage, applyDomTranslations } from "./i18n.js";
 import {
   MAX_RECENT,
   normalizeText,
@@ -95,6 +96,19 @@ function applyTheme(theme) {
   document.documentElement.setAttribute("data-theme", theme || "auto");
 }
 
+function applyLanguage(lang) {
+  setLanguage(lang || "en");
+  applyDomTranslations();
+  if ($("setup-language")) $("setup-language").value = getLanguage();
+  if ($("set-language")) $("set-language").value = getLanguage();
+  markAllTabsDirty();
+  renderHeader();
+  renderStatusPill();
+  renderSelectionBar();
+  if (state.cache) renderActiveTab();
+  if (state.pickerOpen) renderPicker();
+}
+
 function prefix() {
   return state.settings.prefix || "cod:";
 }
@@ -114,12 +128,12 @@ function isEditable() {
 }
 
 function libraryCodeTags() {
-  return (state.cache?.libraryTags || []).filter((t) => isCurrentCode(t));
+  return (state.cache?.libraryTags || []).filter((tag) => isCurrentCode(tag));
 }
 
 function allCodes() {
   const set = new Set(state.codebook);
-  for (const t of libraryCodeTags()) set.add(t);
+  for (const tag of libraryCodeTags()) set.add(tag);
   for (const ann of state.cache?.annotations || []) {
     for (const c of getAnnotationCodes(ann, prefix())) set.add(c);
   }
@@ -174,11 +188,11 @@ function applyDeltaToTags(existingTags, delta) {
   const seen = new Set();
   const out = [];
 
-  for (const t of existingTags || []) {
-    const name = typeof t === "string" ? t : t.tag;
+  for (const tag of existingTags || []) {
+    const name = typeof tag === "string" ? tag : tag.tag;
     if (removeSet.has(name) || seen.has(name)) continue;
     seen.add(name);
-    out.push(typeof t === "string" ? { tag: name } : { ...t });
+    out.push(typeof tag === "string" ? { tag: name } : { ...tag });
   }
   for (const name of addList) {
     if (!seen.has(name)) {
@@ -194,10 +208,10 @@ function recordTagDelta(annKey, tagName, isAdd) {
   const entry = ops[annKey] || { add: [], remove: [] };
 
   if (isAdd) {
-    entry.remove = entry.remove.filter((t) => t !== tagName);
+    entry.remove = entry.remove.filter((x) => x !== tagName);
     if (!entry.add.includes(tagName)) entry.add.push(tagName);
   } else {
-    entry.add = entry.add.filter((t) => t !== tagName);
+    entry.add = entry.add.filter((x) => x !== tagName);
     if (!entry.remove.includes(tagName)) entry.remove.push(tagName);
   }
 
@@ -208,7 +222,6 @@ function recordTagDelta(annKey, tagName, isAdd) {
   }
 }
 
-// Re-apply pending outbox deltas on top of freshly synced server annotations
 function reapplyOutboxToCache(record) {
   const ops = state.outbox?.tagOps || {};
   if (!Object.keys(ops).length) return;
@@ -223,7 +236,6 @@ function reapplyOutboxToCache(record) {
 function scheduleFlush(immediate = false) {
   clearTimeout(flushTimer);
   if (state.settings.demoMode) {
-    // Demo mode only saves locally
     if (state.cache) Storage.saveLibraryCache(state.cache);
     return;
   }
@@ -242,7 +254,7 @@ async function flushOutbox({ silent = false } = {}) {
   }
   if (!state.online || !state.settings.apiKey) {
     renderStatusPill();
-    if (!silent) showToast(`Sem internet: ${pendingCount} alteração(ões) salva(s) na fila offline.`);
+    if (!silent) showToast(t("offlineQueueMsg", { n: pendingCount }));
     return { flushed: 0, remaining: pendingCount };
   }
 
@@ -254,7 +266,6 @@ async function flushOutbox({ silent = false } = {}) {
     const client = new ZoteroApiClient(state.settings.apiKey);
     const libKey = state.cache.libraryKey;
 
-    // 1. Flush pending tag operations
     const tagKeys = Object.keys(state.outbox.tagOps || {});
     if (tagKeys.length > 0) {
       const updates = [];
@@ -267,7 +278,7 @@ async function flushOutbox({ silent = false } = {}) {
         updates.push({
           key: ann.key,
           version: ann.version,
-          tags: (ann.data.tags || []).map((t) => (typeof t === "string" ? { tag: t } : { ...t })),
+          tags: (ann.data.tags || []).map((x) => (typeof x === "string" ? { tag: x } : { ...x })),
           delta: state.outbox.tagOps[annKey]
         });
       }
@@ -285,7 +296,6 @@ async function flushOutbox({ silent = false } = {}) {
           flushed++;
         }
 
-        // Auto-merge 412 version conflicts by fetching latest server item and re-applying delta
         const conflictKeys = failed
           .filter((f) => f.error?.code === 412 || String(f.error?.message || "").includes("changed"))
           .map((f) => f.item.key);
@@ -319,7 +329,6 @@ async function flushOutbox({ silent = false } = {}) {
       }
     }
 
-    // 2. Flush pending notes
     if ((state.outbox.notes || []).length > 0) {
       const remainingNotes = [];
       for (const n of state.outbox.notes) {
@@ -336,7 +345,6 @@ async function flushOutbox({ silent = false } = {}) {
     await Storage.saveOutbox(state.outbox);
     await Storage.saveLibraryCache(state.cache);
 
-    // Clear orange pending dots on visible cards without full re-render
     document.querySelectorAll(".ann-card.pending-sync").forEach((el) => {
       if (!state.outbox.tagOps[el.dataset.annKey]) {
         el.classList.remove("pending-sync");
@@ -345,14 +353,12 @@ async function flushOutbox({ silent = false } = {}) {
 
     const remaining = countOutboxItems(state.outbox);
     if (!silent && flushed > 0) {
-      showToast(`${flushed} alteração(ões) enviada(s) ao Zotero!`);
+      showToast(t("flushedToast", { n: flushed }));
     }
     return { flushed, remaining };
   } catch (err) {
     console.warn("Outbox flush deferred:", err);
-    if (!silent) {
-      showToast("Sem conexão no momento — alterações salvas na fila offline.", 3200);
-    }
+    if (!silent) showToast(t("flushDeferred"), 3200);
     return { flushed, remaining: countOutboxItems(state.outbox) };
   } finally {
     state.flushing = false;
@@ -396,7 +402,7 @@ function rebuildIndexes() {
     const workItem = att?.data?.parentItem ? workByKey.get(att.data.parentItem) : null;
 
     const docKey = workItem?.key || att?.key || ann.data?.parentItem || "unknown";
-    const title = workItem?.data?.title || att?.data?.title || "Documento sem título";
+    const title = workItem?.data?.title || att?.data?.title || "Untitled document";
     const author = workItem?.meta?.creatorSummary || "";
     const parsedDate = workItem?.meta?.parsedDate || workItem?.data?.date || "";
     const yearMatch = String(parsedDate).match(/\d{4}/);
@@ -453,12 +459,12 @@ function annotationsInActiveDocs() {
 
 // ---------- Sync & Auto-Sync ----------
 
-function setSyncingUI(flag, message = "Sincronizando...", silent = false) {
+function setSyncingUI(flag, message = "", silent = false) {
   state.syncing = flag;
   $("btn-sync").classList.toggle("spinning", flag);
   if (!silent) {
     $("sync-banner").classList.toggle("hidden", !flag);
-    $("sync-banner-text").textContent = message;
+    $("sync-banner-text").textContent = message || t("syncing");
   } else if (!flag) {
     $("sync-banner").classList.add("hidden");
   }
@@ -467,24 +473,22 @@ function setSyncingUI(flag, message = "Sincronizando...", silent = false) {
 async function performSync({ full = false, silent = false } = {}) {
   if (state.syncing) return;
   if (state.settings.demoMode) {
-    if (!silent) showToast("Modo demonstração: alterações ficam salvas localmente.");
+    if (!silent) showToast(t("demoNoSync"));
     return;
   }
   if (!state.settings.apiKey || !state.settings.activeLibraryKey) return;
   if (!state.online) {
     renderStatusPill();
-    if (!silent) showToast("Você está offline. Usando cache local.", 2600);
+    if (!silent) showToast(t("offlineUsingCache"), 2600);
     return;
   }
 
-  // First flush any pending local edits before pulling remote changes
   if (countOutboxItems(state.outbox) > 0) {
     await flushOutbox({ silent: true });
   }
 
   const client = new ZoteroApiClient(state.settings.apiKey);
 
-  // Fast 304 check for silent automatic syncs (skip if libraryTags has never been fetched yet)
   const needsTagsFetch = !Array.isArray(state.cache?.libraryTags);
   if (silent && !full && !needsTagsFetch && state.cache?.lastVersion > 0) {
     try {
@@ -494,15 +498,11 @@ async function performSync({ full = false, silent = false } = {}) {
       );
       if (!changed) return;
     } catch {
-      return; // Silently ignore transient network hiccups during background polling
+      return;
     }
   }
 
-  setSyncingUI(
-    true,
-    full ? "Ressincronizando biblioteca..." : "Sincronizando com Zotero...",
-    silent
-  );
+  setSyncingUI(true, full ? t("resyncing") : t("syncingZotero"), silent);
 
   try {
     const { record, changedAnnotationCount } = await client.syncLibrary(
@@ -522,20 +522,18 @@ async function performSync({ full = false, silent = false } = {}) {
     renderHeader();
 
     if (!silent) {
-      showToast(`Sincronizado (${record.annotations.length} anotações · ${allCodes().length} códigos)`);
+      showToast(t("syncedToast", { anns: record.annotations.length, codes: allCodes().length }));
     } else if (changedAnnotationCount > 0) {
       showToast(
         changedAnnotationCount === 1
-          ? "1 anotação atualizada do Zotero"
-          : `${changedAnnotationCount} anotações atualizadas do Zotero`,
+          ? t("oneAnnUpdated")
+          : t("manyAnnsUpdated", { n: changedAnnotationCount }),
         2200
       );
     }
   } catch (err) {
     console.error(err);
-    if (!silent) {
-      showToast(err.message || "Falha ao sincronizar com o Zotero.", 4000);
-    }
+    if (!silent) showToast(err.message || t("syncFailed"), 4000);
   } finally {
     setSyncingUI(false, "", silent);
     renderStatusPill();
@@ -575,13 +573,13 @@ async function connectWithKey(rawKey) {
   errBox.classList.add("hidden");
 
   if (!apiKey) {
-    errBox.textContent = "Informe sua Zotero API Key.";
+    errBox.textContent = t("enterApiKey");
     errBox.classList.remove("hidden");
     return;
   }
 
   $("btn-setup-connect").disabled = true;
-  $("btn-setup-connect").textContent = "Verificando chave...";
+  $("btn-setup-connect").textContent = t("verifyingKey");
 
   try {
     const client = new ZoteroApiClient(apiKey);
@@ -596,11 +594,11 @@ async function connectWithKey(rawKey) {
     });
     await loadActiveLibraryAndShow(true);
   } catch (err) {
-    errBox.textContent = err.message || "Não foi possível validar a API Key.";
+    errBox.textContent = err.message || t("invalidKey");
     errBox.classList.remove("hidden");
   } finally {
     $("btn-setup-connect").disabled = false;
-    $("btn-setup-connect").textContent = "Conectar e sincronizar";
+    $("btn-setup-connect").textContent = t("connectAndSync");
   }
 }
 
@@ -608,13 +606,13 @@ async function startDemoMode() {
   const demo = createDemoLibrary();
   state.settings = Storage.saveSettings({
     demoMode: true,
-    username: "Demonstração",
+    username: t("demoName"),
     activeLibraryKey: demo.libraryKey,
-    libraries: [{ key: demo.libraryKey, name: "Biblioteca de Demonstração", type: "demo", editable: true }]
+    libraries: [{ key: demo.libraryKey, name: t("demoLibraryName"), type: "demo", editable: true }]
   });
   await Storage.saveLibraryCache(demo);
   await loadActiveLibraryAndShow(false);
-  showToast("Modo demonstração ativado");
+  showToast(t("demoActivated"));
 }
 
 async function loadActiveLibraryAndShow(shouldSync) {
@@ -653,11 +651,11 @@ async function loadActiveLibraryAndShow(shouldSync) {
   }
 }
 
-// ---------- Instant Coding (Surgical UI + Outbox + Debounced Flush) ----------
+// ---------- Instant Coding ----------
 
 function toggleCodeInstant(annKeys, codeTag, forceAdd = null, { fromPicker = false } = {}) {
   if (!isEditable()) {
-    showToast("Esta biblioteca é somente leitura com a API Key atual.", 3500);
+    showToast(t("readOnlyLibrary"), 3500);
     return;
   }
 
@@ -669,13 +667,13 @@ function toggleCodeInstant(annKeys, codeTag, forceAdd = null, { fromPicker = fal
 
   let changedAny = false;
   for (const ann of targets) {
-    const currentTags = (ann.data.tags || []).map((t) => (typeof t === "string" ? { tag: t } : { ...t }));
-    const exists = currentTags.some((t) => t.tag === codeTag);
+    const currentTags = (ann.data.tags || []).map((x) => (typeof x === "string" ? { tag: x } : { ...x }));
+    const exists = currentTags.some((x) => x.tag === codeTag);
     if (shouldRemove && !exists) continue;
     if (!shouldRemove && exists) continue;
 
     ann.data.tags = shouldRemove
-      ? currentTags.filter((t) => t.tag !== codeTag)
+      ? currentTags.filter((x) => x.tag !== codeTag)
       : [...currentTags, { tag: codeTag }];
 
     if (!state.settings.demoMode) {
@@ -689,7 +687,6 @@ function toggleCodeInstant(annKeys, codeTag, forceAdd = null, { fromPicker = fal
   rememberCodes([codeTag]);
   if (!shouldRemove) pushRecent(codeTag);
 
-  // Persist local cache & outbox asynchronously (non-blocking)
   Storage.saveLibraryCache(state.cache);
   if (!state.settings.demoMode) {
     Storage.saveOutbox(state.outbox);
@@ -698,7 +695,6 @@ function toggleCodeInstant(annKeys, codeTag, forceAdd = null, { fromPicker = fal
   scheduleFlush(false);
 
   if (fromPicker) {
-    // Fast path: update ONLY the affected DOM elements inside the picker (< 2ms!)
     state.pickerDirty = true;
     updatePickerVisualState(codeTag);
   } else {
@@ -708,7 +704,6 @@ function toggleCodeInstant(annKeys, codeTag, forceAdd = null, { fromPicker = fal
   }
 }
 
-// Surgical DOM update inside open Code Picker (zero full re-renders!)
 function updatePickerVisualState(codeTag) {
   const st = pickerTagState(codeTag);
   const symbol = st === "all" ? "✓" : st === "some" ? "–" : "";
@@ -730,17 +725,17 @@ function updatePickerVisualState(codeTag) {
 
 async function renameCodeBranch(oldPath, newRawPath) {
   if (!isEditable()) {
-    showToast("Biblioteca somente leitura.");
+    showToast(t("readOnlyLibrary"));
     return;
   }
   const plan = planRename(oldPath, newRawPath, allCodes(), prefix());
   if (!plan) {
-    showToast("Nenhuma alteração necessária.");
+    showToast(t("noChangesNeeded"));
     return;
   }
   if (plan.merges.length > 0) {
     const list = plan.merges.map(([, to]) => codePathLabel(to, prefix())).join(", ");
-    if (!confirm(`O código de destino já existe (${list}). Deseja fundir os códigos?`)) return;
+    if (!confirm(t("mergeConfirm", { list }))) return;
   }
 
   const renameMap = new Map(plan.renames);
@@ -752,8 +747,8 @@ async function renameCodeBranch(oldPath, newRawPath) {
     const seen = new Set();
     const nextTags = [];
 
-    for (const t of tags) {
-      const name = typeof t === "string" ? t : t.tag;
+    for (const tagObj of tags) {
+      const name = typeof tagObj === "string" ? tagObj : tagObj.tag;
       const mapped = renameMap.get(name) || name;
       if (mapped !== name) {
         changed = true;
@@ -764,7 +759,7 @@ async function renameCodeBranch(oldPath, newRawPath) {
       }
       if (!seen.has(mapped)) {
         seen.add(mapped);
-        nextTags.push(typeof t === "string" ? { tag: mapped } : { ...t, tag: mapped });
+        nextTags.push(typeof tagObj === "string" ? { tag: mapped } : { ...tagObj, tag: mapped });
       }
     }
     if (changed) {
@@ -785,10 +780,11 @@ async function renameCodeBranch(oldPath, newRawPath) {
   renderActiveTab();
   renderStatusPill();
 
+  const prettyPath = plan.targetPath.replace(/\//g, " › ");
   showToast(
     state.online || state.settings.demoMode
-      ? `Renomeado para ${plan.targetPath.replace(/\//g, " › ")} (${touched} anotações)`
-      : `Renomeado offline (${touched} anotações na fila)`
+      ? t("renamedOnline", { path: prettyPath, n: touched })
+      : t("renamedOffline", { n: touched })
   );
 
   if (!state.settings.demoMode && state.online) {
@@ -798,7 +794,7 @@ async function renameCodeBranch(oldPath, newRawPath) {
 
 async function createZoteroNoteFromSegments(segments) {
   if (!segments.length) {
-    showToast("Nenhum segmento para criar nota.");
+    showToast(t("noSegmentsNote"));
     return;
   }
   const codeLabels = [...state.selectedCodePaths].map((p) => p.replace(/\//g, " › "));
@@ -813,12 +809,12 @@ async function createZoteroNoteFromSegments(segments) {
 
   if (state.settings.demoMode) {
     await navigator.clipboard?.writeText(formatSegmentsAsText(segments, state.workByAnnKey, prefix())).catch(() => {});
-    showToast(`Modo demo: nota "${title}" preparada (texto copiado).`);
+    showToast(t("demoNoteCreated", { title }));
     return;
   }
 
   if (!isEditable()) {
-    showToast("Biblioteca somente leitura.");
+    showToast(t("readOnlyLibrary"));
     return;
   }
 
@@ -835,15 +831,15 @@ async function createZoteroNoteFromSegments(segments) {
     });
     await Storage.saveOutbox(state.outbox);
     renderStatusPill();
-    showToast(`Offline: nota "${title}" salva na fila para enviar ao reconectar.`);
+    showToast(t("offlineNoteQueued", { title }));
     return;
   }
 
-  setSyncingUI(true, "Criando nota no Zotero...", false);
+  setSyncingUI(true, t("creatingNote"), false);
   try {
     const client = new ZoteroApiClient(state.settings.apiKey);
     await client.createNote(state.cache.libraryKey, html, cols);
-    showToast(`Nota "${title}" criada no Zotero!`);
+    showToast(t("noteCreated", { title }));
   } catch {
     state.outbox.notes.push({
       id: `note_${Date.now()}`,
@@ -855,13 +851,13 @@ async function createZoteroNoteFromSegments(segments) {
     });
     await Storage.saveOutbox(state.outbox);
     renderStatusPill();
-    showToast("Sem conexão — nota salva na fila offline para enviar depois.", 3500);
+    showToast(t("noteQueuedError"), 3500);
   } finally {
     setSyncingUI(false, "", false);
   }
 }
 
-// ---------- Backup Export / Import (JSON) ----------
+// ---------- Backup Export / Import ----------
 
 function exportBackupJson() {
   if (!state.cache) return;
@@ -882,7 +878,7 @@ function exportBackupJson() {
   a.download = `qda-codes-backup-${new Date().toISOString().slice(0, 10)}.json`;
   a.click();
   URL.revokeObjectURL(url);
-  showToast("Backup JSON exportado!");
+  showToast(t("backupExported"));
 }
 
 async function importBackupJson(file) {
@@ -891,7 +887,7 @@ async function importBackupJson(file) {
     const text = await file.text();
     const data = JSON.parse(text);
     if (data.app !== "qda-codes-zotero-android") {
-      throw new Error("Arquivo não é um backup válido do QDA Codes.");
+      throw new Error(t("invalidBackup"));
     }
     if (Array.isArray(data.codebook)) {
       rememberCodes(data.codebook);
@@ -902,8 +898,8 @@ async function importBackupJson(file) {
     }
     if (data.outbox?.tagOps) {
       for (const [annKey, delta] of Object.entries(data.outbox.tagOps)) {
-        for (const t of delta.add || []) recordTagDelta(annKey, t, true);
-        for (const t of delta.remove || []) recordTagDelta(annKey, t, false);
+        for (const tag of delta.add || []) recordTagDelta(annKey, tag, true);
+        for (const tag of delta.remove || []) recordTagDelta(annKey, tag, false);
       }
       reapplyOutboxToCache(state.cache);
     }
@@ -918,16 +914,16 @@ async function importBackupJson(file) {
     rebuildIndexes();
     renderActiveTab();
     renderStatusPill();
-    showToast("Backup importado com sucesso!");
+    showToast(t("backupImported"));
     if (state.online && countOutboxItems(state.outbox) > 0) {
       flushOutbox({ silent: false });
     }
   } catch (err) {
-    showToast(err.message || "Falha ao importar backup.", 3500);
+    showToast(err.message || t("backupImportFailed"), 3500);
   }
 }
 
-// ---------- Rendering (Lazy per-tab + Paginated) ----------
+// ---------- Rendering ----------
 
 function renderActiveTab() {
   const tab = state.activeTab;
@@ -941,11 +937,11 @@ function renderActiveTab() {
 function renderHeader() {
   const lib = activeLibraryObj();
   if (!lib) {
-    $("header-subtitle").textContent = "Não conectado";
+    $("header-subtitle").textContent = t("notConnected");
     return;
   }
   const total = state.cache?.annotations?.length || 0;
-  $("header-subtitle").textContent = `${lib.name} · ${total} anotações`;
+  $("header-subtitle").textContent = `${lib.name} · ${t("annotationsCount", { n: total })}`;
 }
 
 function renderStatusPill() {
@@ -958,15 +954,15 @@ function renderStatusPill() {
 
   if (!state.online) {
     pill.className = "status-pill offline";
-    pill.textContent = pending > 0 ? `Offline · ${pending} pend.` : "Offline";
+    pill.textContent = pending > 0 ? t("offlinePending", { n: pending }) : t("offline");
     pill.classList.remove("hidden");
   } else if (state.flushing) {
     pill.className = "status-pill saving";
-    pill.textContent = "Salvando…";
+    pill.textContent = t("saving");
     pill.classList.remove("hidden");
   } else if (pending > 0) {
     pill.className = "status-pill pending";
-    pill.textContent = `${pending} pend.`;
+    pill.textContent = t("pendingCount", { n: pending });
     pill.classList.remove("hidden");
   } else {
     pill.classList.add("hidden");
@@ -979,13 +975,13 @@ function renderSelectionBar() {
   bar.classList.toggle("hidden", count === 0);
   if (count === 0) return;
 
-  $("selection-count").textContent = count === 1 ? "1 selecionada" : `${count} selecionadas`;
+  $("selection-count").textContent = count === 1 ? t("oneSelected") : t("manySelected", { n: count });
   const last = state.recent[0];
   const repBtn = $("btn-sel-repeat");
   if (last) {
     repBtn.classList.remove("hidden");
     repBtn.textContent = `↻ ${codeParts(last, prefix()).slice(-1)[0]}`;
-    repBtn.title = `Aplicar ${codePathLabel(last, prefix())}`;
+    repBtn.title = t("applyCodeTitle", { code: codePathLabel(last, prefix()) });
   } else {
     repBtn.classList.add("hidden");
   }
@@ -998,11 +994,11 @@ function renderInbox() {
 
   const select = $("inbox-doc-filter");
   const prevVal = state.inboxDocKey;
-  select.innerHTML = `<option value="">Todos os documentos (${state.docsList.length})</option>`;
+  select.innerHTML = `<option value="">${escapeHtml(t("allDocs", { n: state.docsList.length }))}</option>`;
   for (const doc of state.docsList) {
     const opt = document.createElement("option");
     opt.value = doc.key;
-    opt.textContent = `${formatWorkHeader(doc)} (${doc.uncodedAnns} sem cód.)`;
+    opt.textContent = `${formatWorkHeader(doc)} (${t("docUncodedSuffix", { n: doc.uncodedAnns })})`;
     select.appendChild(opt);
   }
   select.value = prevVal;
@@ -1036,11 +1032,9 @@ function renderInbox() {
   const container = $("inbox-list");
   container.innerHTML = "";
   if (!list.length) {
-    container.innerHTML = `<div class="empty-state">${
-      state.inboxFilter === "uncoded"
-        ? "Nenhuma anotação sem código neste filtro. Tudo codificado!"
-        : "Nenhuma anotação encontrada."
-    }</div>`;
+    container.innerHTML = `<div class="empty-state">${escapeHtml(
+      state.inboxFilter === "uncoded" ? t("emptyUncoded") : t("emptyAnnotations")
+    )}</div>`;
     return;
   }
 
@@ -1054,7 +1048,7 @@ function renderInbox() {
     const rem = list.length - state.inboxLimit;
     const moreBtn = document.createElement("button");
     moreBtn.className = "load-more-btn";
-    moreBtn.textContent = `Carregar mais (${rem} restantes)`;
+    moreBtn.textContent = t("loadMore", { n: rem });
     moreBtn.addEventListener("click", () => {
       state.inboxLimit += PAGE_SIZE;
       renderInbox();
@@ -1120,7 +1114,9 @@ function createAnnotationCard(ann, parsedSearch = null, showWorkHeader = false) 
   if (text) {
     textP.innerHTML = parsedSearch ? highlightMatches(text, parsedSearch) : escapeHtml(text);
   } else {
-    textP.innerHTML = `<em class="muted">(${escapeHtml(ann.data?.annotationType || "anotação")} sem texto)</em>`;
+    textP.innerHTML = `<em class="muted">${escapeHtml(
+      t("annotationNoText", { type: ann.data?.annotationType || "annotation" })
+    )}</em>`;
   }
   card.appendChild(textP);
 
@@ -1160,18 +1156,18 @@ function createAnnotationCard(ann, parsedSearch = null, showWorkHeader = false) 
     const repBtn = document.createElement("button");
     repBtn.className = "ann-btn repeat";
     repBtn.textContent = "↻";
-    repBtn.title = `Aplicar ${codePathLabel(lastCode, prefix())}`;
+    repBtn.title = t("applyCodeTitle", { code: codePathLabel(lastCode, prefix()) });
     repBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       toggleCodeInstant([ann.key], lastCode, true);
-      showToast(`Aplicado: ${codePathLabel(lastCode, prefix())}`, 1500);
+      showToast(t("appliedToast", { code: codePathLabel(lastCode, prefix()) }), 1500);
     });
     actions.appendChild(repBtn);
   }
 
   const codeBtn = document.createElement("button");
   codeBtn.className = "ann-btn";
-  codeBtn.textContent = codes.length ? "Códigos…" : "+ Codificar";
+  codeBtn.textContent = codes.length ? t("codesBtn") : t("addCodeBtn");
   codeBtn.addEventListener("click", (e) => {
     e.stopPropagation();
     openCodePicker([ann.key]);
@@ -1194,7 +1190,7 @@ function renderCodeTree() {
   const forgetBtn = $("btn-forget-unused");
   if (unused.length > 0) {
     forgetBtn.classList.remove("hidden");
-    forgetBtn.textContent = `Esquecer ${unused.length} sem uso`;
+    forgetBtn.textContent = t("forgetUnused", { n: unused.length });
   } else {
     forgetBtn.classList.add("hidden");
   }
@@ -1204,8 +1200,8 @@ function renderCodeTree() {
     activeBar.classList.remove("hidden");
     $("active-codes-summary").textContent =
       state.selectedCodePaths.size === 1
-        ? "1 código selecionado"
-        : `${state.selectedCodePaths.size} códigos selecionados`;
+        ? t("oneCodeSelected")
+        : t("manyCodesSelected", { n: state.selectedCodePaths.size });
   } else {
     activeBar.classList.add("hidden");
   }
@@ -1215,7 +1211,7 @@ function renderCodeTree() {
   container.innerHTML = "";
 
   if (root.children.size === 0) {
-    container.innerHTML = `<div class="empty-state">Nenhum código com prefixo <code>${escapeHtml(prefix())}</code> ainda. Toque em <strong>+ Novo</strong> ou codifique uma anotação.</div>`;
+    container.innerHTML = `<div class="empty-state">${t("emptyCodes", { prefix: escapeHtml(prefix()) })}</div>`;
     return;
   }
 
@@ -1271,12 +1267,12 @@ function renderCodeTree() {
     const menuBtn = document.createElement("button");
     menuBtn.className = "tree-menu-btn";
     menuBtn.textContent = "⋮";
-    menuBtn.title = "Renomear ou mover código";
+    menuBtn.title = t("renameMoveTitle");
     menuBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       openPromptModal({
-        title: "Renomear ou mover código",
-        desc: `Atual: ${node.path.replace(/\//g, " › ")}. Use "/" para mover de nível (ex.: tema/subtema). Subcódigos acompanham a mudança.`,
+        title: t("renameMoveTitle"),
+        desc: t("renameMoveDesc", { path: node.path.replace(/\//g, " › ") }),
         initialValue: node.path,
         onConfirm: (val) => renameCodeBranch(node.path, val)
       });
@@ -1308,7 +1304,7 @@ function renderCodeTree() {
   }
 
   if (!renderedAny) {
-    container.innerHTML = `<div class="empty-state">Nenhum código corresponde ao filtro atual.</div>`;
+    container.innerHTML = `<div class="empty-state">${escapeHtml(t("emptyCodesFilter"))}</div>`;
   } else {
     container.appendChild(frag);
   }
@@ -1317,7 +1313,7 @@ function renderCodeTree() {
 function renderDocs() {
   const scopeSelect = $("scope-select");
   const prevScope = state.scopeCollectionKey;
-  scopeSelect.innerHTML = `<option value="">Escopo: Toda a biblioteca</option>`;
+  scopeSelect.innerHTML = `<option value="">${escapeHtml(t("scopeEntireLibrary"))}</option>`;
 
   const cols = state.cache?.collections || [];
   const byParent = new Map();
@@ -1354,14 +1350,14 @@ function renderDocs() {
   const hint = $("active-docs-hint");
   hint.textContent =
     state.activeDocKeys.size > 0
-      ? `${state.activeDocKeys.size} documento(s) ativo(s) filtrando códigos e segmentos.`
-      : "Toque em documentos para ativá-los (estilo MAXQDA). Sem nenhum ativo, todos entram na contagem.";
+      ? t("docsActiveHint", { n: state.activeDocKeys.size })
+      : t("docsDefaultHint");
 
   const listEl = $("docs-list");
   listEl.innerHTML = "";
 
   if (!visibleDocs.length) {
-    listEl.innerHTML = `<div class="empty-state">Nenhum documento com anotações neste escopo.</div>`;
+    listEl.innerHTML = `<div class="empty-state">${escapeHtml(t("emptyDocs"))}</div>`;
     return;
   }
 
@@ -1382,13 +1378,13 @@ function renderDocs() {
     const info = document.createElement("div");
     info.className = "doc-info";
     info.innerHTML = `<div class="doc-title">${escapeHtml(doc.title)}</div><div class="doc-meta">${escapeHtml(
-      [doc.author, doc.year].filter(Boolean).join(" · ") || "Sem autor/ano"
+      [doc.author, doc.year].filter(Boolean).join(" · ") || t("noAuthorYear")
     )}</div>`;
     row.appendChild(info);
 
     const counts = document.createElement("div");
     counts.className = "doc-counts";
-    counts.innerHTML = `<span><strong>${doc.codedAnns}</strong> cod.</span><span class="muted">${doc.totalAnns} total</span>`;
+    counts.innerHTML = `<span><strong>${doc.codedAnns}</strong> ${escapeHtml(t("codedShort"))}</span><span class="muted">${doc.totalAnns} ${escapeHtml(t("totalShort"))}</span>`;
     row.appendChild(counts);
 
     row.addEventListener("click", () => toggleDocActive(doc.key));
@@ -1455,7 +1451,7 @@ function getFilteredSegments() {
 function renderSegments() {
   const { segments, parsed } = getFilteredSegments();
   $("segments-count").textContent =
-    segments.length === 1 ? "1 segmento" : `${segments.length} segmentos`;
+    segments.length === 1 ? t("oneSegment") : t("manySegments", { n: segments.length });
 
   const ctxWrap = $("segments-context-chips");
   ctxWrap.innerHTML = "";
@@ -1473,7 +1469,7 @@ function renderSegments() {
   if (state.activeDocKeys.size > 0) {
     const chip = document.createElement("button");
     chip.className = "chip";
-    chip.textContent = `${state.activeDocKeys.size} doc(s) ativo(s) ✕`;
+    chip.textContent = t("activeDocsChip", { n: state.activeDocKeys.size });
     chip.addEventListener("click", () => {
       state.activeDocKeys.clear();
       state.dirtyTabs.add("tab-docs");
@@ -1486,7 +1482,7 @@ function renderSegments() {
   const listEl = $("segments-list");
   listEl.innerHTML = "";
   if (!segments.length) {
-    listEl.innerHTML = `<div class="empty-state">Nenhum segmento encontrado com os filtros atuais.</div>`;
+    listEl.innerHTML = `<div class="empty-state">${escapeHtml(t("emptySegments"))}</div>`;
     return;
   }
 
@@ -1511,7 +1507,7 @@ function renderSegments() {
     const rem = segments.length - shown;
     const moreBtn = document.createElement("button");
     moreBtn.className = "load-more-btn";
-    moreBtn.textContent = `Carregar mais (${rem} restantes)`;
+    moreBtn.textContent = t("loadMore", { n: rem });
     moreBtn.addEventListener("click", () => {
       state.segmentsLimit += PAGE_SIZE;
       renderSegments();
@@ -1533,8 +1529,8 @@ function openCodePicker(annKeys) {
   state.pickerDirty = false;
   $("picker-search").value = "";
   $("picker-title").textContent =
-    annKeys.length === 1 ? "Codificar anotação" : `Codificar ${annKeys.length} anotações`;
-  $("picker-subtitle").textContent = "Toque para aplicar/remover — resposta imediata";
+    annKeys.length === 1 ? t("pickerTitleOne") : t("pickerTitleMany", { n: annKeys.length });
+  $("picker-subtitle").textContent = t("pickerSubtitle");
   $("picker-backdrop").classList.remove("hidden");
   renderPicker();
 }
@@ -1548,7 +1544,6 @@ function closeCodePicker() {
     rebuildIndexes();
     renderActiveTab();
     renderSelectionBar();
-    // Flush queued changes right away in background
     scheduleFlush(true);
   }
 }
@@ -1617,7 +1612,7 @@ function renderPicker() {
     if (candidate && !exactExists) {
       const createRow = document.createElement("div");
       createRow.className = "picker-row picker-create";
-      createRow.textContent = `+ Criar código "${codePathLabel(candidate, prefix())}" e aplicar`;
+      createRow.textContent = t("pickerCreate", { code: codePathLabel(candidate, prefix()) });
       createRow.addEventListener("click", () => {
         toggleCodeInstant(state.pickerTargetKeys, candidate, true, { fromPicker: true });
         state.pickerSearch = "";
@@ -1636,7 +1631,7 @@ function renderPicker() {
     crumbWrap.innerHTML = "";
     const rootBtn = document.createElement("button");
     rootBtn.className = "crumb-btn";
-    rootBtn.textContent = "Raiz";
+    rootBtn.textContent = t("pickerRoot");
     rootBtn.addEventListener("click", () => {
       state.pickerPath = [];
       renderPicker();
@@ -1672,11 +1667,11 @@ function renderPicker() {
 
   const frag = document.createDocumentFragment();
   if (node !== root && node.code) {
-    frag.appendChild(createPickerCodeRow(`${node.name} (o próprio)`, node.code, false, null));
+    frag.appendChild(createPickerCodeRow(t("pickerItself", { name: node.name }), node.code, false, null));
   }
 
   if (node.children.size === 0 && !node.code) {
-    listEl.innerHTML = `<div class="empty-state">Digite acima para criar seu primeiro código (ex.: <code>tema/subtema</code>).</div>`;
+    listEl.innerHTML = `<div class="empty-state">${t("pickerEmpty")}</div>`;
     return;
   }
 
@@ -1702,7 +1697,7 @@ function createPickerCodeRow(label, codeTag, hasChildren, onDrill) {
   check.className = "picker-check" + (st === "all" ? " all" : st === "some" ? " some" : "");
   check.dataset.code = codeTag;
   check.textContent = st === "all" ? "✓" : st === "some" ? "–" : "";
-  check.title = "Aplicar / remover este código";
+  check.title = t("toggleCodeTitle");
   check.addEventListener("click", (e) => {
     e.stopPropagation();
     toggleCodeInstant(state.pickerTargetKeys, codeTag, null, { fromPicker: true });
@@ -1717,7 +1712,7 @@ function createPickerCodeRow(label, codeTag, hasChildren, onDrill) {
   if (hasChildren && onDrill) {
     const drill = document.createElement("button");
     drill.className = "picker-drill";
-    drill.textContent = "Subcódigos ›";
+    drill.textContent = t("pickerSubcodes");
     drill.addEventListener("click", (e) => {
       e.stopPropagation();
       onDrill();
@@ -1752,12 +1747,14 @@ function closePromptModal() {
 }
 
 function openSettings() {
+  $("set-language").value = state.settings.language || "en";
+
   const libSel = $("set-library");
   libSel.innerHTML = "";
   for (const lib of state.settings.libraries || []) {
     const opt = document.createElement("option");
     opt.value = lib.key;
-    opt.textContent = lib.name + (lib.editable ? "" : " (somente leitura)");
+    opt.textContent = lib.name + (lib.editable ? "" : t("readOnlySuffix"));
     libSel.appendChild(opt);
   }
   libSel.value = state.settings.activeLibraryKey;
@@ -1765,12 +1762,18 @@ function openSettings() {
   $("set-prefix").value = state.settings.prefix || "cod:";
   $("set-theme").value = state.settings.theme || "auto";
 
+  const locale = getLanguage() === "pt" ? "pt-BR" : "en-US";
   const lastSync = state.cache?.lastSyncAt
-    ? new Date(state.cache.lastSyncAt).toLocaleString("pt-BR")
-    : "nunca";
+    ? new Date(state.cache.lastSyncAt).toLocaleString(locale)
+    : t("never");
   const pending = countOutboxItems(state.outbox);
   const libTagCount = libraryCodeTags().length;
-  $("set-sync-info").textContent = `App v4 · Tags "${prefix()}" na biblioteca: ${libTagCount} · Último sync: ${lastSync} · Pendências: ${pending}`;
+  $("set-sync-info").textContent = t("syncInfoLine", {
+    prefix: prefix(),
+    tags: libTagCount,
+    last: lastSync,
+    pending
+  });
 
   $("settings-backdrop").classList.remove("hidden");
 }
@@ -1795,24 +1798,21 @@ function switchTab(tabId) {
 // ---------- Event Wiring ----------
 
 function wireEvents() {
-  // Network & visibility lifecycle for offline queue + silent auto-sync
   window.addEventListener("online", () => {
     state.online = true;
     renderStatusPill();
-    showToast("Conexão restabelecida — sincronizando…", 2000);
+    showToast(t("backOnline"), 2000);
     flushOutbox({ silent: false }).then(() => performSync({ full: false, silent: true }));
   });
 
   window.addEventListener("offline", () => {
     state.online = false;
     renderStatusPill();
-    showToast("Modo offline ativo — suas alterações serão salvas localmente.", 3000);
+    showToast(t("offlineModeActive"), 3000);
   });
 
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
-      triggerFocusAutoSync();
-    }
+    if (document.visibilityState === "visible") triggerFocusAutoSync();
   });
 
   window.addEventListener("focus", () => {
@@ -1820,6 +1820,10 @@ function wireEvents() {
   });
 
   // Setup
+  $("setup-language").addEventListener("change", (e) => {
+    state.settings = Storage.saveSettings({ language: e.target.value });
+    applyLanguage(e.target.value);
+  });
   $("btn-setup-connect").addEventListener("click", () => connectWithKey($("setup-api-key").value));
   $("setup-api-key").addEventListener("keydown", (e) => {
     if (e.key === "Enter") connectWithKey($("setup-api-key").value);
@@ -1831,7 +1835,7 @@ function wireEvents() {
   $("btn-settings").addEventListener("click", openSettings);
   $("btn-status-pill").addEventListener("click", () => {
     if (!state.online) {
-      showToast("Sem internet. As alterações pendentes serão enviadas assim que reconectar.", 3200);
+      showToast(t("offlineStatusTap"), 3200);
     } else {
       flushOutbox({ silent: false });
     }
@@ -1853,14 +1857,14 @@ function wireEvents() {
     const last = state.recent[0];
     if (last) {
       toggleCodeInstant([...state.selectedAnnKeys], last, true);
-      showToast(`Aplicado: ${codePathLabel(last, prefix())}`, 1800);
+      showToast(t("appliedToast", { code: codePathLabel(last, prefix()) }), 1800);
     }
   });
   $("btn-sel-copy").addEventListener("click", async () => {
     const segs = [...state.selectedAnnKeys].map((k) => state.annByKey.get(k)).filter(Boolean);
     const txt = formatSegmentsAsText(segs, state.workByAnnKey, prefix());
     await navigator.clipboard.writeText(txt);
-    showToast(`${segs.length} segmento(s) copiado(s)!`);
+    showToast(t("copiedSegments", { n: segs.length }));
   });
   $("btn-sel-note").addEventListener("click", () => {
     const segs = [...state.selectedAnnKeys].map((k) => state.annByKey.get(k)).filter(Boolean);
@@ -1898,15 +1902,15 @@ function wireEvents() {
   });
   $("btn-new-code").addEventListener("click", () => {
     openPromptModal({
-      title: "Novo código no codebook",
-      desc: "Use / para criar subcódigos (ex.: metodologia/entrevistas).",
+      title: t("newCodeTitle"),
+      desc: t("newCodeDesc"),
       initialValue: "",
       onConfirm: (val) => {
         const code = makeCode(val, allCodes(), prefix());
         if (!code) return;
         rememberCodes([code]);
         renderCodeTree();
-        showToast(`Código criado: ${codePathLabel(code, prefix())}`);
+        showToast(t("codeCreated", { code: codePathLabel(code, prefix()) }));
       }
     });
   });
@@ -1930,12 +1934,12 @@ function wireEvents() {
   $("btn-forget-unused").addEventListener("click", () => {
     const unused = unusedCodes();
     if (!unused.length) return;
-    if (!confirm(`Remover ${unused.length} código(s) sem segmentos do codebook local?`)) return;
+    if (!confirm(t("forgetConfirm", { n: unused.length }))) return;
     const used = usedCodesSet();
     state.codebook = new Set([...state.codebook].filter((c) => used.has(c)));
     Storage.saveCodebook(state.cache.libraryKey, state.codebook, isCurrentCode);
     renderCodeTree();
-    showToast("Códigos sem uso removidos do codebook.");
+    showToast(t("unusedRemoved"));
   });
   $("btn-view-selected-segments").addEventListener("click", () => {
     state.dirtyTabs.add("tab-segments");
@@ -1989,9 +1993,9 @@ function wireEvents() {
   });
   $("btn-seg-copy-all").addEventListener("click", async () => {
     const { segments } = getFilteredSegments();
-    if (!segments.length) return showToast("Nenhum segmento listado.");
+    if (!segments.length) return showToast(t("noSegmentsListed"));
     await navigator.clipboard.writeText(formatSegmentsAsText(segments, state.workByAnnKey, prefix()));
-    showToast(`${segments.length} segmento(s) copiado(s)!`);
+    showToast(t("copiedSegments", { n: segments.length }));
   });
   $("btn-seg-note-all").addEventListener("click", () => {
     const { segments } = getFilteredSegments();
@@ -2013,6 +2017,11 @@ function wireEvents() {
   $("settings-backdrop").addEventListener("click", (e) => {
     if (e.target === $("settings-backdrop")) closeSettings();
   });
+  $("set-language").addEventListener("change", (e) => {
+    state.settings = Storage.saveSettings({ language: e.target.value });
+    applyLanguage(e.target.value);
+    openSettings();
+  });
   $("set-library").addEventListener("change", async (e) => {
     state.settings = Storage.saveSettings({ activeLibraryKey: e.target.value });
     closeSettings();
@@ -2023,8 +2032,8 @@ function wireEvents() {
     setupAutoSync();
     showToast(
       Number(e.target.value) > 0
-        ? `Sincronização automática: a cada ${e.target.value}s`
-        : "Sincronização automática desligada"
+        ? t("autoSyncSet", { n: e.target.value })
+        : t("autoSyncOff")
     );
   });
   $("set-prefix").addEventListener("change", (e) => {
@@ -2036,7 +2045,7 @@ function wireEvents() {
     }
     rebuildIndexes();
     renderActiveTab();
-    showToast(`Prefixo alterado para "${next}"`);
+    showToast(t("prefixChanged", { prefix: next }));
   });
   $("set-theme").addEventListener("change", (e) => {
     state.settings = Storage.saveSettings({ theme: e.target.value });
@@ -2054,7 +2063,7 @@ function wireEvents() {
     performSync({ full: true, silent: false });
   });
   $("btn-disconnect").addEventListener("click", async () => {
-    if (!confirm("Desconectar esta conta Zotero deste aparelho?")) return;
+    if (!confirm(t("disconnectConfirm"))) return;
     if (state.cache?.libraryKey) await Storage.deleteLibraryCache(state.cache.libraryKey);
     Storage.clearCredentials();
     state.settings = Storage.getSettings();
@@ -2065,7 +2074,7 @@ function wireEvents() {
     $("main-app").classList.add("hidden");
     $("bottom-nav").classList.add("hidden");
     $("setup-view").classList.remove("hidden");
-    $("header-subtitle").textContent = "Não conectado";
+    $("header-subtitle").textContent = t("notConnected");
     renderStatusPill();
   });
 
@@ -2087,6 +2096,7 @@ function wireEvents() {
 
 async function init() {
   applyTheme(state.settings.theme);
+  applyLanguage(state.settings.language || "en");
   wireEvents();
 
   if ("serviceWorker" in navigator) {

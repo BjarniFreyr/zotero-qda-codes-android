@@ -59,7 +59,7 @@ export class ZoteroApiClient {
       } else if (res.status === 404) {
         msg = "Recurso não encontrado no Zotero.";
       } else if (res.status === 412) {
-        msg = "Conflito de versão: o item foi alterado em outro dispositivo. Sincronize e tente novamente.";
+        msg = "Conflito de versão: o item foi alterado em outro dispositivo.";
       } else if (text) {
         msg = `${msg}: ${text.slice(0, 160)}`;
       }
@@ -69,7 +69,17 @@ export class ZoteroApiClient {
     return { status: res.status, data: json, headers: res.headers };
   }
 
-  // Validate API key and discover userID, username, permissions, and group libraries
+  // Lightweight check using If-Modified-Since-Version (returns false on 304 Not Modified)
+  async hasLibraryChanged(libraryKey, sinceVersion) {
+    if (!sinceVersion || sinceVersion <= 0) return true;
+    const { status, headers } = await this.request(`/${libraryKey}/items?limit=1`, {
+      headers: { "If-Modified-Since-Version": String(sinceVersion) }
+    });
+    if (status === 304) return false;
+    const serverVer = Number(headers.get("Last-Modified-Version") || 0);
+    return serverVer > sinceVersion;
+  }
+
   async validateKey() {
     const { data } = await this.request("/keys/current");
     const userId = String(data.userID);
@@ -103,13 +113,12 @@ export class ZoteroApiClient {
         }
       }
     } catch {
-      // Groups might not be accessible with this key; ignore gracefully
+      // Groups might not be accessible with this key
     }
 
     return { userId, username, libraries, access };
   }
 
-  // Paginated GET helper
   async fetchAllPages(pathWithQuery, onProgress = null) {
     const items = [];
     let start = 0;
@@ -137,7 +146,6 @@ export class ZoteroApiClient {
     return { items, lastVersion };
   }
 
-  // Full or incremental sync of collections, annotations, and their parent attachments/works
   async syncLibrary(libraryKey, existingCache = null, onStatus = null) {
     const since = existingCache?.lastVersion || 0;
     const isIncremental = since > 0;
@@ -156,7 +164,7 @@ export class ZoteroApiClient {
     const { items: newCols, lastVersion: colVer } = await this.fetchAllPages(colQuery);
     for (const c of newCols) collectionsMap.set(c.key, c);
 
-    // 2. Annotations (all annotation items in the library)
+    // 2. Annotations
     if (onStatus) {
       onStatus(isIncremental ? "Sincronizando anotações..." : "Baixando anotações...");
     }
@@ -172,7 +180,10 @@ export class ZoteroApiClient {
         if (onStatus && total) onStatus(`Baixando anotações (${loaded}/${total})...`);
       }
     );
+
+    let changedAnnotationCount = 0;
     for (const a of newAnns) {
+      changedAnnotationCount++;
       if (a.data?.deleted) {
         annotationsMap.delete(a.key);
       } else {
@@ -186,13 +197,11 @@ export class ZoteroApiClient {
         const { data: deleted } = await this.request(`/${libraryKey}/deleted?since=${since}`);
         if (deleted?.items) {
           for (const k of deleted.items) {
-            annotationsMap.delete(k);
+            if (annotationsMap.delete(k)) changedAnnotationCount++;
           }
         }
         if (deleted?.collections) {
-          for (const k of deleted.collections) {
-            collectionsMap.delete(k);
-          }
+          for (const k of deleted.collections) collectionsMap.delete(k);
         }
       } catch {
         // Ignore if /deleted is unavailable
@@ -219,7 +228,6 @@ export class ZoteroApiClient {
       for (const att of fetchedAttachments) attachmentsMap.set(att.key, att);
     }
 
-    // Also refresh changed attachments/works on incremental sync so collection membership & titles stay fresh
     if (isIncremental) {
       const changedParents = await this.fetchAllPages(
         `/${libraryKey}/items?itemType=-annotation&since=${since}`
@@ -250,19 +258,21 @@ export class ZoteroApiClient {
     const lastVersion = Math.max(since, colVer, annVer);
 
     return {
-      libraryKey,
-      lastVersion,
-      lastSyncAt: new Date().toISOString(),
-      collections: [...collectionsMap.values()],
-      annotations: [...annotationsMap.values()],
-      attachments: [...attachmentsMap.values()],
-      works: [...worksMap.values()]
+      record: {
+        libraryKey,
+        lastVersion,
+        lastSyncAt: new Date().toISOString(),
+        collections: [...collectionsMap.values()],
+        annotations: [...annotationsMap.values()],
+        attachments: [...attachmentsMap.values()],
+        works: [...worksMap.values()]
+      },
+      changedAnnotationCount
     };
   }
 
   async fetchItemsByKeys(libraryKey, keys) {
     const out = [];
-    // Zotero API accepts up to 50 comma-separated itemKeys per request
     for (let i = 0; i < keys.length; i += 50) {
       const batch = keys.slice(i, i + 50);
       const { data } = await this.request(
@@ -273,11 +283,11 @@ export class ZoteroApiClient {
     return out;
   }
 
-  // Batch update tags on annotations via POST (PATCH semantics, max 50 items per request)
+  // Batch update tags via POST (PATCH semantics, max 50 items per request)
   async updateAnnotationTags(libraryKey, updates) {
-    // updates: [{ key, version, tags: [{ tag: "..." }] }]
     const updatedItems = new Map();
     const failed = [];
+    let lastVersion = 0;
 
     for (let i = 0; i < updates.length; i += 50) {
       const batch = updates.slice(i, i + 50);
@@ -287,15 +297,24 @@ export class ZoteroApiClient {
         tags: u.tags
       }));
 
-      const { data } = await this.request(`/${libraryKey}/items`, {
+      const { data, headers } = await this.request(`/${libraryKey}/items`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
       });
 
+      const ver = Number(headers.get("Last-Modified-Version") || 0);
+      if (ver > lastVersion) lastVersion = ver;
+
       if (data?.successful) {
         for (const item of Object.values(data.successful)) {
           updatedItems.set(item.key, item);
+        }
+      }
+      if (data?.unchanged) {
+        for (const [idx, key] of Object.entries(data.unchanged)) {
+          const orig = batch[Number(idx)];
+          if (orig) updatedItems.set(key, null);
         }
       }
       if (data?.failed) {
@@ -305,10 +324,9 @@ export class ZoteroApiClient {
       }
     }
 
-    return { updatedItems, failed };
+    return { updatedItems, failed, lastVersion };
   }
 
-  // Create a standalone Zotero note (optionally inside a collection)
   async createNote(libraryKey, noteHtml, collections = [], tags = []) {
     const payload = [
       {

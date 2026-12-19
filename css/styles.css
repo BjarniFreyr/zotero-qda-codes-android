@@ -12,6 +12,8 @@
   --primary-text: #1d4ed8;
   --danger: #dc2626;
   --danger-soft: #fee2e2;
+  --warn: #d97706;
+  --warn-soft: #fef3c7;
   --success: #16a34a;
   --mark-bg: #fef08a;
   --mark-text: #0f172a;
@@ -36,6 +38,8 @@
     --primary-text: #93c5fd;
     --danger: #ef4444;
     --danger-soft: rgba(239, 68, 68, 0.18);
+    --warn: #f59e0b;
+    --warn-soft: rgba(245, 158, 11, 0.2);
     --mark-bg: #854d0e;
     --mark-text: #fef9c3;
     --header-bg: #0f172a;
@@ -55,6 +59,8 @@
   --primary-text: #93c5fd;
   --danger: #ef4444;
   --danger-soft: rgba(239, 68, 68, 0.18);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.2);
   --mark-bg: #854d0e;
   --mark-text: #fef9c3;
   --header-bg: #0f172a;
@@ -138,6 +144,32 @@ html, body {
   display: flex;
   align-items: center;
   gap: 4px;
+  flex-shrink: 0;
+}
+
+.status-pill {
+  border: none;
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.status-pill.offline {
+  background: #dc2626;
+  color: #fff;
+}
+
+.status-pill.pending {
+  background: #f59e0b;
+  color: #111827;
+}
+
+.status-pill.saving {
+  background: rgba(255, 255, 255, 0.18);
+  color: #f8fafc;
 }
 
 .icon-btn {
@@ -333,6 +365,19 @@ html, body {
   font-size: 12px;
 }
 
+.load-more-btn {
+  width: 100%;
+  margin-top: 4px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px dashed var(--border);
+  background: var(--surface);
+  color: var(--primary-text);
+  font-weight: 600;
+  font-size: 14px;
+  cursor: pointer;
+}
+
 /* Chips */
 .chip-row {
   display: flex;
@@ -427,7 +472,7 @@ html, body {
   overflow-x: auto;
 }
 
-/* Cards (Annotations & Segments) */
+/* Cards */
 .card-list {
   padding: 10px 12px;
   display: flex;
@@ -451,12 +496,22 @@ html, body {
   border-radius: var(--radius);
   padding: 12px 12px 10px;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
-  transition: border-color 0.12s, background 0.12s;
 }
 
 .ann-card.selected {
   background: var(--primary-soft);
   border-color: var(--primary);
+}
+
+.ann-card.pending-sync::after {
+  content: "";
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
 }
 
 .ann-meta {
@@ -760,7 +815,7 @@ mark {
   color: var(--primary);
 }
 
-/* Bottom Sheet (Code Picker & Settings) */
+/* Bottom Sheet */
 .sheet-backdrop {
   position: fixed;
   inset: 0;
@@ -896,11 +951,6 @@ mark {
   flex: 1;
   font-size: 14.5px;
   min-width: 0;
-}
-
-.picker-sub {
-  font-size: 12px;
-  color: var(--text-muted);
 }
 
 .picker-drill {

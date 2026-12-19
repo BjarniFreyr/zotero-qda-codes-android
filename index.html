@@ -21,6 +21,7 @@
       </div>
     </div>
     <div class="header-actions">
+      <button id="btn-status-pill" class="status-pill hidden" title="Status de sincronização / pendências"></button>
       <button id="btn-sync" class="icon-btn" title="Sincronizar com Zotero" aria-label="Sincronizar">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
@@ -44,7 +45,7 @@
     <span id="sync-banner-text">Sincronizando...</span>
   </div>
 
-  <!-- Setup / Onboarding View (shown when not connected) -->
+  <!-- Setup / Onboarding View -->
   <main id="setup-view" class="setup-view hidden">
     <div class="setup-card">
       <img src="./icons/icon.svg" alt="" class="setup-logo" />
@@ -70,7 +71,7 @@
 
   <!-- Main Workspace -->
   <main id="main-app" class="main-app hidden">
-    <!-- Selection Bulk Action Bar (appears when annotations are selected) -->
+    <!-- Selection Bulk Action Bar -->
     <div id="selection-bar" class="selection-bar hidden">
       <div class="selection-bar-left">
         <button id="btn-sel-clear" class="icon-btn small" aria-label="Limpar seleção">✕</button>
@@ -84,7 +85,7 @@
       </div>
     </div>
 
-    <!-- TAB 1: CODIFICAR (Inbox / Recentes — Option 1 rapid coding workflow) -->
+    <!-- TAB 1: CODIFICAR -->
     <section id="tab-inbox" class="tab-panel active">
       <div class="toolbar">
         <div class="chip-row" id="inbox-filter-chips">
@@ -101,13 +102,13 @@
         <div id="repeat-quickbar" class="repeat-quickbar hidden">
           <span class="repeat-label">Último código:</span>
           <strong id="repeat-code-name"></strong>
-          <span class="repeat-hint">Toque no ícone ↻ em qualquer cartão para aplicar</span>
+          <span class="repeat-hint">Toque em ↻ em qualquer cartão</span>
         </div>
       </div>
       <div id="inbox-list" class="card-list"></div>
     </section>
 
-    <!-- TAB 2: CÓDIGOS (Hierarchical Code Tree) -->
+    <!-- TAB 2: CÓDIGOS -->
     <section id="tab-codes" class="tab-panel">
       <div class="toolbar">
         <div class="toolbar-row">
@@ -134,7 +135,7 @@
       <div id="code-tree-container" class="tree-container"></div>
     </section>
 
-    <!-- TAB 3: DOCUMENTOS (Scope & MAXQDA-style document activation) -->
+    <!-- TAB 3: DOCUMENTOS -->
     <section id="tab-docs" class="tab-panel">
       <div class="toolbar">
         <div class="toolbar-row">
@@ -154,7 +155,7 @@
       <div id="docs-list" class="doc-list"></div>
     </section>
 
-    <!-- TAB 4: SEGMENTOS (Retrieved coded segments, search, copy, create note) -->
+    <!-- TAB 4: SEGMENTOS -->
     <section id="tab-segments" class="tab-panel">
       <div class="toolbar">
         <div class="toolbar-row">
@@ -234,6 +235,18 @@
         </div>
 
         <div class="form-group">
+          <label class="field-label" for="set-autosync">Sincronização automática</label>
+          <select id="set-autosync" class="select-input">
+            <option value="15">A cada 15 segundos + ao voltar para o app</option>
+            <option value="20">A cada 20 segundos + ao voltar para o app</option>
+            <option value="30">A cada 30 segundos + ao voltar para o app</option>
+            <option value="60">A cada 1 minuto + ao voltar para o app</option>
+            <option value="0">Desligada (apenas manual)</option>
+          </select>
+          <p class="field-hint">Usa checagem leve (<code>304 Not Modified</code>) — quase sem gasto de dados quando nada mudou.</p>
+        </div>
+
+        <div class="form-group">
           <label class="field-label" for="set-prefix">Prefixo dos códigos</label>
           <input id="set-prefix" type="text" class="text-input" value="cod:" />
           <p class="field-hint">Padrão <code>cod:</code> — igual ao plugin de desktop. Alterar o prefixo não renomeia tags existentes.</p>
@@ -249,8 +262,17 @@
         </div>
 
         <div class="form-group">
-          <label class="field-label">Sincronização</label>
+          <label class="field-label">Modo offline e backup</label>
           <p id="set-sync-info" class="field-hint"></p>
+          <div class="inline-actions wrap">
+            <button id="btn-export-backup" class="btn btn-secondary btn-sm">Exportar backup JSON</button>
+            <button id="btn-import-backup" class="btn btn-secondary btn-sm">Importar backup</button>
+            <input id="input-import-backup" type="file" accept="application/json,.json" class="hidden" />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label class="field-label">Conta e cache</label>
           <div class="inline-actions wrap">
             <button id="btn-full-resync" class="btn btn-secondary btn-sm">Ressincronizar tudo</button>
             <button id="btn-disconnect" class="btn btn-danger btn-sm">Desconectar conta</button>

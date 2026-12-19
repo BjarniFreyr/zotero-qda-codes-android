@@ -1,6 +1,7 @@
 // QDA Codes Android — Main Application Controller
+// v2: Offline Outbox + Auto-sync (304) + Instant Surgical Picker & Debounced Flush + Pagination
 
-import { Storage } from "./storage.js";
+import { Storage, emptyOutbox, countOutboxItems } from "./storage.js";
 import { ZoteroApiClient } from "./zotero-api.js";
 import { createDemoLibrary } from "./demo-data.js";
 import {
@@ -29,25 +30,33 @@ import {
 } from "./qda-core.js";
 
 const $ = (id) => document.getElementById(id);
+const PAGE_SIZE = 60;
+const FLUSH_DEBOUNCE_MS = 700;
+const FOCUS_SYNC_COOLDOWN_MS = 4000;
 
 const state = {
   settings: Storage.getSettings(),
-  cache: null, // { libraryKey, lastVersion, lastSyncAt, collections, annotations, attachments, works }
+  cache: null,
+  outbox: emptyOutbox(""),
   codebook: new Set(),
   recent: [],
 
   // Derived indexes
-  workByAnnKey: new Map(), // annKey -> { key, title, author, year, collections: Set }
-  docsList: [], // [{ key, title, author, year, collections, totalAnns, codedAnns, uncodedAnns }]
-  collectionDescendants: new Map(), // colKey -> Set(colKey + subcollections)
+  annByKey: new Map(),
+  workByAnnKey: new Map(),
+  docsList: [],
+  collectionDescendants: new Map(),
 
   // UI state
   activeTab: "tab-inbox",
-  inboxFilter: "uncoded", // "uncoded" | "recent" | "coded"
+  dirtyTabs: new Set(["tab-inbox", "tab-codes", "tab-docs", "tab-segments"]),
+  inboxFilter: "uncoded",
   inboxDocKey: "",
-  scopeCollectionKey: "", // "" = entire library
+  inboxLimit: PAGE_SIZE,
+  segmentsLimit: PAGE_SIZE,
+  scopeCollectionKey: "",
   activeDocKeys: new Set(),
-  selectedCodePaths: new Set(), // lowercase path keys
+  selectedCodePaths: new Set(),
   expandedPaths: new Set(),
   hideEmptyCodes: false,
   includeSubcodes: true,
@@ -59,14 +68,20 @@ const state = {
   // Code picker state
   pickerOpen: false,
   pickerTargetKeys: [],
-  pickerPath: [], // breadcrumb parts
+  pickerPath: [],
   pickerSearch: "",
+  pickerDirty: false,
 
-  // Sync lock
-  syncing: false
+  // Sync / network state
+  online: navigator.onLine !== false,
+  syncing: false,
+  flushing: false,
+  lastAutoCheckAt: 0
 };
 
 let toastTimer = null;
+let flushTimer = null;
+let autoSyncInterval = null;
 
 function showToast(msg, duration = 2600) {
   const el = $("toast");
@@ -101,9 +116,7 @@ function isEditable() {
 function allCodes() {
   const set = new Set(state.codebook);
   for (const ann of state.cache?.annotations || []) {
-    for (const c of getAnnotationCodes(ann, prefix())) {
-      set.add(c);
-    }
+    for (const c of getAnnotationCodes(ann, prefix())) set.add(c);
   }
   return [...set];
 }
@@ -141,16 +154,217 @@ function pushRecent(code) {
   }
 }
 
+function markAllTabsDirty() {
+  state.dirtyTabs.add("tab-inbox");
+  state.dirtyTabs.add("tab-codes");
+  state.dirtyTabs.add("tab-docs");
+  state.dirtyTabs.add("tab-segments");
+}
+
+// ---------- Outbox (Offline Queue + Delta Merge) ----------
+
+function applyDeltaToTags(existingTags, delta) {
+  const removeSet = new Set(delta?.remove || []);
+  const addList = delta?.add || [];
+  const seen = new Set();
+  const out = [];
+
+  for (const t of existingTags || []) {
+    const name = typeof t === "string" ? t : t.tag;
+    if (removeSet.has(name) || seen.has(name)) continue;
+    seen.add(name);
+    out.push(typeof t === "string" ? { tag: name } : { ...t });
+  }
+  for (const name of addList) {
+    if (!seen.has(name)) {
+      seen.add(name);
+      out.push({ tag: name });
+    }
+  }
+  return out;
+}
+
+function recordTagDelta(annKey, tagName, isAdd) {
+  const ops = state.outbox.tagOps || (state.outbox.tagOps = {});
+  const entry = ops[annKey] || { add: [], remove: [] };
+
+  if (isAdd) {
+    entry.remove = entry.remove.filter((t) => t !== tagName);
+    if (!entry.add.includes(tagName)) entry.add.push(tagName);
+  } else {
+    entry.add = entry.add.filter((t) => t !== tagName);
+    if (!entry.remove.includes(tagName)) entry.remove.push(tagName);
+  }
+
+  if (entry.add.length === 0 && entry.remove.length === 0) {
+    delete ops[annKey];
+  } else {
+    ops[annKey] = entry;
+  }
+}
+
+// Re-apply pending outbox deltas on top of freshly synced server annotations
+function reapplyOutboxToCache(record) {
+  const ops = state.outbox?.tagOps || {};
+  if (!Object.keys(ops).length) return;
+  for (const ann of record.annotations || []) {
+    const delta = ops[ann.key];
+    if (delta) {
+      ann.data.tags = applyDeltaToTags(ann.data.tags, delta);
+    }
+  }
+}
+
+function scheduleFlush(immediate = false) {
+  clearTimeout(flushTimer);
+  if (state.settings.demoMode) {
+    // Demo mode only saves locally
+    if (state.cache) Storage.saveLibraryCache(state.cache);
+    return;
+  }
+  const delay = immediate ? 0 : FLUSH_DEBOUNCE_MS;
+  flushTimer = setTimeout(() => {
+    flushOutbox({ silent: true });
+  }, delay);
+}
+
+async function flushOutbox({ silent = false } = {}) {
+  if (state.flushing || state.settings.demoMode || !state.cache) return { flushed: 0, remaining: 0 };
+  const pendingCount = countOutboxItems(state.outbox);
+  if (pendingCount === 0) {
+    renderStatusPill();
+    return { flushed: 0, remaining: 0 };
+  }
+  if (!state.online || !state.settings.apiKey) {
+    renderStatusPill();
+    if (!silent) showToast(`Sem internet: ${pendingCount} alteração(ões) salva(s) na fila offline.`);
+    return { flushed: 0, remaining: pendingCount };
+  }
+
+  state.flushing = true;
+  renderStatusPill();
+
+  let flushed = 0;
+  try {
+    const client = new ZoteroApiClient(state.settings.apiKey);
+    const libKey = state.cache.libraryKey;
+
+    // 1. Flush pending tag operations
+    const tagKeys = Object.keys(state.outbox.tagOps || {});
+    if (tagKeys.length > 0) {
+      const updates = [];
+      for (const annKey of tagKeys) {
+        const ann = state.annByKey.get(annKey);
+        if (!ann) {
+          delete state.outbox.tagOps[annKey];
+          continue;
+        }
+        updates.push({
+          key: ann.key,
+          version: ann.version,
+          tags: (ann.data.tags || []).map((t) => (typeof t === "string" ? { tag: t } : { ...t })),
+          delta: state.outbox.tagOps[annKey]
+        });
+      }
+
+      if (updates.length > 0) {
+        const { updatedItems, failed, lastVersion } = await client.updateAnnotationTags(libKey, updates);
+
+        for (const [key, serverItem] of updatedItems) {
+          if (serverItem) {
+            const idx = state.cache.annotations.findIndex((a) => a.key === key);
+            if (idx !== -1) state.cache.annotations[idx] = serverItem;
+            state.annByKey.set(key, serverItem);
+          }
+          delete state.outbox.tagOps[key];
+          flushed++;
+        }
+
+        // Auto-merge 412 version conflicts by fetching latest server item and re-applying delta
+        const conflictKeys = failed
+          .filter((f) => f.error?.code === 412 || String(f.error?.message || "").includes("changed"))
+          .map((f) => f.item.key);
+
+        if (conflictKeys.length > 0) {
+          const latestItems = await client.fetchItemsByKeys(libKey, conflictKeys);
+          const retryUpdates = [];
+          for (const fresh of latestItems) {
+            const delta = state.outbox.tagOps[fresh.key];
+            if (!delta) continue;
+            const mergedTags = applyDeltaToTags(fresh.data.tags, delta);
+            retryUpdates.push({ key: fresh.key, version: fresh.version, tags: mergedTags });
+          }
+          if (retryUpdates.length > 0) {
+            const retryRes = await client.updateAnnotationTags(libKey, retryUpdates);
+            for (const [key, serverItem] of retryRes.updatedItems) {
+              if (serverItem) {
+                const idx = state.cache.annotations.findIndex((a) => a.key === key);
+                if (idx !== -1) state.cache.annotations[idx] = serverItem;
+                state.annByKey.set(key, serverItem);
+              }
+              delete state.outbox.tagOps[key];
+              flushed++;
+            }
+          }
+        }
+
+        if (lastVersion > (state.cache.lastVersion || 0)) {
+          state.cache.lastVersion = lastVersion;
+        }
+      }
+    }
+
+    // 2. Flush pending notes
+    if ((state.outbox.notes || []).length > 0) {
+      const remainingNotes = [];
+      for (const n of state.outbox.notes) {
+        try {
+          await client.createNote(libKey, n.html, n.collections, n.tags || []);
+          flushed++;
+        } catch {
+          remainingNotes.push(n);
+        }
+      }
+      state.outbox.notes = remainingNotes;
+    }
+
+    await Storage.saveOutbox(state.outbox);
+    await Storage.saveLibraryCache(state.cache);
+
+    // Clear orange pending dots on visible cards without full re-render
+    document.querySelectorAll(".ann-card.pending-sync").forEach((el) => {
+      if (!state.outbox.tagOps[el.dataset.annKey]) {
+        el.classList.remove("pending-sync");
+      }
+    });
+
+    const remaining = countOutboxItems(state.outbox);
+    if (!silent && flushed > 0) {
+      showToast(`${flushed} alteração(ões) enviada(s) ao Zotero!`);
+    }
+    return { flushed, remaining };
+  } catch (err) {
+    console.warn("Outbox flush deferred:", err);
+    if (!silent) {
+      showToast("Sem conexão no momento — alterações salvas na fila offline.", 3200);
+    }
+    return { flushed, remaining: countOutboxItems(state.outbox) };
+  } finally {
+    state.flushing = false;
+    renderStatusPill();
+  }
+}
+
 // ---------- Derived Indexes ----------
 
 function rebuildIndexes() {
+  state.annByKey = new Map();
   state.workByAnnKey = new Map();
   state.docsList = [];
   state.collectionDescendants = new Map();
 
   if (!state.cache) return;
 
-  // Collection tree descendants
   const childrenByParent = new Map();
   for (const col of state.cache.collections || []) {
     const p = col.data?.parentCollection || "";
@@ -172,6 +386,7 @@ function rebuildIndexes() {
   const docAcc = new Map();
 
   for (const ann of state.cache.annotations || []) {
+    state.annByKey.set(ann.key, ann);
     const att = attByKey.get(ann.data?.parentItem);
     const workItem = att?.data?.parentItem ? workByKey.get(att.data.parentItem) : null;
 
@@ -203,14 +418,15 @@ function rebuildIndexes() {
     formatWorkHeader(a).localeCompare(formatWorkHeader(b), undefined, { sensitivity: "base" })
   );
 
-  // Sync codebook with all used codes
   rememberCodes([...usedCodesSet()]);
+  markAllTabsDirty();
 }
 
 function annotationsInScope() {
   const anns = state.cache?.annotations || [];
   if (!state.scopeCollectionKey) return anns;
-  const allowedCols = state.collectionDescendants.get(state.scopeCollectionKey) || new Set([state.scopeCollectionKey]);
+  const allowedCols =
+    state.collectionDescendants.get(state.scopeCollectionKey) || new Set([state.scopeCollectionKey]);
   return anns.filter((ann) => {
     const w = state.workByAnnKey.get(ann.key);
     if (!w) return false;
@@ -230,43 +446,121 @@ function annotationsInActiveDocs() {
   });
 }
 
-// ---------- Sync & Auth ----------
+// ---------- Sync & Auto-Sync ----------
 
-function setSyncing(flag, message = "Sincronizando...") {
+function setSyncingUI(flag, message = "Sincronizando...", silent = false) {
   state.syncing = flag;
   $("btn-sync").classList.toggle("spinning", flag);
-  $("sync-banner").classList.toggle("hidden", !flag);
-  $("sync-banner-text").textContent = message;
+  if (!silent) {
+    $("sync-banner").classList.toggle("hidden", !flag);
+    $("sync-banner-text").textContent = message;
+  } else if (!flag) {
+    $("sync-banner").classList.add("hidden");
+  }
 }
 
-async function performSync(full = false) {
+async function performSync({ full = false, silent = false } = {}) {
   if (state.syncing) return;
   if (state.settings.demoMode) {
-    showToast("Modo demonstração: alterações ficam salvas localmente.");
+    if (!silent) showToast("Modo demonstração: alterações ficam salvas localmente.");
     return;
   }
   if (!state.settings.apiKey || !state.settings.activeLibraryKey) return;
+  if (!state.online) {
+    renderStatusPill();
+    if (!silent) showToast("Você está offline. Usando cache local.", 2600);
+    return;
+  }
 
-  setSyncing(true, full ? "Ressincronizando biblioteca..." : "Sincronizando com Zotero...");
+  // First flush any pending local edits before pulling remote changes
+  if (countOutboxItems(state.outbox) > 0) {
+    await flushOutbox({ silent: true });
+  }
+
+  const client = new ZoteroApiClient(state.settings.apiKey);
+
+  // Fast 304 check for silent automatic syncs
+  if (silent && !full && state.cache?.lastVersion > 0) {
+    try {
+      const changed = await client.hasLibraryChanged(
+        state.settings.activeLibraryKey,
+        state.cache.lastVersion
+      );
+      if (!changed) return;
+    } catch {
+      return; // Silently ignore transient network hiccups during background polling
+    }
+  }
+
+  setSyncingUI(
+    true,
+    full ? "Ressincronizando biblioteca..." : "Sincronizando com Zotero...",
+    silent
+  );
+
   try {
-    const client = new ZoteroApiClient(state.settings.apiKey);
-    const updated = await client.syncLibrary(
+    const { record, changedAnnotationCount } = await client.syncLibrary(
       state.settings.activeLibraryKey,
       full ? null : state.cache,
-      (msg) => { $("sync-banner-text").textContent = msg; }
+      (msg) => {
+        if (!silent) $("sync-banner-text").textContent = msg;
+      }
     );
-    state.cache = updated;
-    await Storage.saveLibraryCache(updated);
+
+    reapplyOutboxToCache(record);
+    state.cache = record;
+    await Storage.saveLibraryCache(record);
     rebuildIndexes();
-    renderAll();
-    showToast(`Sincronizado (${updated.annotations.length} anotações)`);
+    renderActiveTab();
+    renderHeader();
+
+    if (!silent) {
+      showToast(`Sincronizado (${record.annotations.length} anotações)`);
+    } else if (changedAnnotationCount > 0) {
+      showToast(
+        changedAnnotationCount === 1
+          ? "1 anotação atualizada do Zotero"
+          : `${changedAnnotationCount} anotações atualizadas do Zotero`,
+        2200
+      );
+    }
   } catch (err) {
     console.error(err);
-    showToast(err.message || "Falha ao sincronizar com o Zotero.", 4000);
+    if (!silent) {
+      showToast(err.message || "Falha ao sincronizar com o Zotero.", 4000);
+    }
   } finally {
-    setSyncing(false);
+    setSyncingUI(false, "", silent);
+    renderStatusPill();
   }
 }
+
+function setupAutoSync() {
+  if (autoSyncInterval) {
+    clearInterval(autoSyncInterval);
+    autoSyncInterval = null;
+  }
+  const secs = Number(state.settings.autoSyncSeconds ?? 20);
+  if (secs <= 0 || state.settings.demoMode || !state.settings.apiKey) return;
+
+  autoSyncInterval = setInterval(() => {
+    if (document.visibilityState !== "visible") return;
+    if (!state.online || state.syncing || state.flushing || state.pickerOpen) return;
+    performSync({ full: false, silent: true });
+  }, secs * 1000);
+}
+
+function triggerFocusAutoSync() {
+  const secs = Number(state.settings.autoSyncSeconds ?? 20);
+  if (secs <= 0 || state.settings.demoMode || !state.settings.apiKey) return;
+  if (!state.online || state.syncing || state.pickerOpen) return;
+  const now = Date.now();
+  if (now - state.lastAutoCheckAt < FOCUS_SYNC_COOLDOWN_MS) return;
+  state.lastAutoCheckAt = now;
+  performSync({ full: false, silent: true });
+}
+
+// ---------- Auth & Library Boot ----------
 
 async function connectWithKey(rawKey) {
   const apiKey = (rawKey || "").trim();
@@ -319,6 +613,9 @@ async function startDemoMode() {
 async function loadActiveLibraryAndShow(shouldSync) {
   const libKey = state.settings.activeLibraryKey;
   state.cache = await Storage.loadLibraryCache(libKey);
+  state.outbox = await Storage.loadOutbox(libKey);
+  if (state.cache) reapplyOutboxToCache(state.cache);
+
   state.codebook = Storage.getCodebook(libKey, isCurrentCode);
   state.recent = Storage.getRecent(libKey, isCurrentCode);
   state.activeDocKeys.clear();
@@ -326,91 +623,100 @@ async function loadActiveLibraryAndShow(shouldSync) {
   state.selectedAnnKeys.clear();
   state.scopeCollectionKey = "";
   state.inboxDocKey = "";
+  state.inboxLimit = PAGE_SIZE;
+  state.segmentsLimit = PAGE_SIZE;
 
   $("setup-view").classList.add("hidden");
   $("main-app").classList.remove("hidden");
   $("bottom-nav").classList.remove("hidden");
 
   rebuildIndexes();
-  renderAll();
+  renderHeader();
+  renderStatusPill();
+  renderSelectionBar();
+  renderActiveTab();
+  setupAutoSync();
 
   if (shouldSync && !state.settings.demoMode) {
-    await performSync(false);
+    await performSync({ full: false, silent: false });
+  } else if (countOutboxItems(state.outbox) > 0 && state.online) {
+    flushOutbox({ silent: true });
   }
 }
 
-// ---------- Write Operations (Apply/Remove/Rename Codes, Create Note) ----------
+// ---------- Instant Coding (Surgical UI + Outbox + Debounced Flush) ----------
 
-async function toggleCodeOnAnnotations(annKeys, codeTag, forceAdd = null) {
+function toggleCodeInstant(annKeys, codeTag, forceAdd = null, { fromPicker = false } = {}) {
   if (!isEditable()) {
     showToast("Esta biblioteca é somente leitura com a API Key atual.", 3500);
     return;
   }
-  const keySet = new Set(annKeys);
-  const targets = (state.cache?.annotations || []).filter((a) => keySet.has(a.key));
+
+  const targets = annKeys.map((k) => state.annByKey.get(k)).filter(Boolean);
   if (!targets.length) return;
 
   const allHave = targets.every((a) => hasTag(a, codeTag));
   const shouldRemove = forceAdd === null ? allHave : !forceAdd;
 
-  const updates = [];
+  let changedAny = false;
   for (const ann of targets) {
     const currentTags = (ann.data.tags || []).map((t) => (typeof t === "string" ? { tag: t } : { ...t }));
     const exists = currentTags.some((t) => t.tag === codeTag);
     if (shouldRemove && !exists) continue;
     if (!shouldRemove && exists) continue;
 
-    const nextTags = shouldRemove
+    ann.data.tags = shouldRemove
       ? currentTags.filter((t) => t.tag !== codeTag)
       : [...currentTags, { tag: codeTag }];
-    updates.push({ ann, key: ann.key, version: ann.version, tags: nextTags });
+
+    if (!state.settings.demoMode) {
+      recordTagDelta(ann.key, codeTag, !shouldRemove);
+    }
+    changedAny = true;
   }
 
-  if (!updates.length) return;
+  if (!changedAny) return;
 
-  // Optimistic local update
-  const prevSnapshots = updates.map((u) => ({ ann: u.ann, tags: u.ann.data.tags }));
-  for (const u of updates) {
-    u.ann.data.tags = u.tags;
-  }
   rememberCodes([codeTag]);
   if (!shouldRemove) pushRecent(codeTag);
-  rebuildIndexes();
-  renderAll();
-  if (state.pickerOpen) renderPicker();
 
-  if (state.settings.demoMode) {
-    await Storage.saveLibraryCache(state.cache);
-    return;
+  // Persist local cache & outbox asynchronously (non-blocking)
+  Storage.saveLibraryCache(state.cache);
+  if (!state.settings.demoMode) {
+    Storage.saveOutbox(state.outbox);
   }
+  renderStatusPill();
+  scheduleFlush(false);
 
-  try {
-    const client = new ZoteroApiClient(state.settings.apiKey);
-    const { updatedItems, failed } = await client.updateAnnotationTags(
-      state.cache.libraryKey,
-      updates
-    );
-    for (const [key, item] of updatedItems) {
-      const idx = state.cache.annotations.findIndex((a) => a.key === key);
-      if (idx !== -1) state.cache.annotations[idx] = item;
-    }
-    if (failed.length) {
-      showToast(`${failed.length} anotação(ões) tiveram conflito de versão. Sincronize e tente de novo.`, 4000);
-      await performSync(false);
-      return;
-    }
-    await Storage.saveLibraryCache(state.cache);
+  if (fromPicker) {
+    // Fast path: update ONLY the affected DOM elements inside the picker (< 2ms!)
+    state.pickerDirty = true;
+    updatePickerVisualState(codeTag);
+  } else {
     rebuildIndexes();
-    renderAll();
-    if (state.pickerOpen) renderPicker();
-  } catch (err) {
-    // Rollback on failure
-    for (const snap of prevSnapshots) snap.ann.data.tags = snap.tags;
-    rebuildIndexes();
-    renderAll();
-    if (state.pickerOpen) renderPicker();
-    showToast(err.message || "Erro ao salvar no Zotero.", 4000);
+    renderActiveTab();
+    renderSelectionBar();
   }
+}
+
+// Surgical DOM update inside open Code Picker (zero full re-renders!)
+function updatePickerVisualState(codeTag) {
+  const st = pickerTagState(codeTag);
+  const symbol = st === "all" ? "✓" : st === "some" ? "–" : "";
+
+  document.querySelectorAll(`#picker-list .picker-check[data-code]`).forEach((btn) => {
+    if (btn.dataset.code === codeTag) {
+      btn.className = "picker-check" + (st === "all" ? " all" : st === "some" ? " some" : "");
+      btn.textContent = symbol;
+    }
+  });
+
+  document.querySelectorAll(`#picker-recent .chip[data-code]`).forEach((chip) => {
+    if (chip.dataset.code === codeTag) {
+      chip.classList.toggle("active", st === "all");
+      chip.textContent = `${symbol ? symbol + " " : ""}${codePathLabel(codeTag, prefix())}`;
+    }
+  });
 }
 
 async function renameCodeBranch(oldPath, newRawPath) {
@@ -425,65 +731,59 @@ async function renameCodeBranch(oldPath, newRawPath) {
   }
   if (plan.merges.length > 0) {
     const list = plan.merges.map(([, to]) => codePathLabel(to, prefix())).join(", ");
-    if (!confirm(`O código de destino já existe (${list}). Deseja fundir os códigos?`)) {
-      return;
-    }
+    if (!confirm(`O código de destino já existe (${list}). Deseja fundir os códigos?`)) return;
   }
 
   const renameMap = new Map(plan.renames);
-  const updates = [];
+  let touched = 0;
 
   for (const ann of state.cache.annotations) {
     const tags = ann.data.tags || [];
     let changed = false;
     const seen = new Set();
     const nextTags = [];
+
     for (const t of tags) {
       const name = typeof t === "string" ? t : t.tag;
       const mapped = renameMap.get(name) || name;
-      if (mapped !== name) changed = true;
+      if (mapped !== name) {
+        changed = true;
+        if (!state.settings.demoMode) {
+          recordTagDelta(ann.key, name, false);
+          recordTagDelta(ann.key, mapped, true);
+        }
+      }
       if (!seen.has(mapped)) {
         seen.add(mapped);
         nextTags.push(typeof t === "string" ? { tag: mapped } : { ...t, tag: mapped });
       }
     }
     if (changed) {
-      updates.push({ ann, key: ann.key, version: ann.version, tags: nextTags });
+      ann.data.tags = nextTags;
+      touched++;
     }
   }
 
-  setSyncing(true, `Renomeando em ${updates.length} anotação(ões)...`);
-  try {
-    if (!state.settings.demoMode && updates.length > 0) {
-      const client = new ZoteroApiClient(state.settings.apiKey);
-      const { updatedItems, failed } = await client.updateAnnotationTags(state.cache.libraryKey, updates);
-      for (const [key, item] of updatedItems) {
-        const idx = state.cache.annotations.findIndex((a) => a.key === key);
-        if (idx !== -1) state.cache.annotations[idx] = item;
-      }
-      if (failed.length) {
-        showToast("Houve conflito em alguns itens. Sincronizando...", 3500);
-        await performSync(false);
-        return;
-      }
-    } else {
-      for (const u of updates) u.ann.data.tags = u.tags;
-    }
+  state.codebook = new Set([...state.codebook].map((c) => renameMap.get(c) || c));
+  Storage.saveCodebook(state.cache.libraryKey, state.codebook, isCurrentCode);
+  state.recent = [...new Set(state.recent.map((c) => renameMap.get(c) || c))];
+  Storage.saveRecent(state.cache.libraryKey, state.recent, isCurrentCode);
 
-    // Update codebook & recent
-    state.codebook = new Set([...state.codebook].map((c) => renameMap.get(c) || c));
-    Storage.saveCodebook(state.cache.libraryKey, state.codebook, isCurrentCode);
-    state.recent = [...new Set(state.recent.map((c) => renameMap.get(c) || c))];
-    Storage.saveRecent(state.cache.libraryKey, state.recent, isCurrentCode);
+  await Storage.saveLibraryCache(state.cache);
+  if (!state.settings.demoMode) await Storage.saveOutbox(state.outbox);
 
-    await Storage.saveLibraryCache(state.cache);
-    rebuildIndexes();
-    renderAll();
-    showToast(`Código renomeado para ${plan.targetPath.replace(/\//g, " › ")}`);
-  } catch (err) {
-    showToast(err.message || "Erro ao renomear código.", 4000);
-  } finally {
-    setSyncing(false);
+  rebuildIndexes();
+  renderActiveTab();
+  renderStatusPill();
+
+  showToast(
+    state.online || state.settings.demoMode
+      ? `Renomeado para ${plan.targetPath.replace(/\//g, " › ")} (${touched} anotações)`
+      : `Renomeado offline (${touched} anotações na fila)`
+  );
+
+  if (!state.settings.demoMode && state.online) {
+    flushOutbox({ silent: true });
   }
 }
 
@@ -513,28 +813,120 @@ async function createZoteroNoteFromSegments(segments) {
     return;
   }
 
-  setSyncing(true, "Criando nota no Zotero...");
+  const cols = state.scopeCollectionKey ? [state.scopeCollectionKey] : [];
+
+  if (!state.online) {
+    state.outbox.notes.push({
+      id: `note_${Date.now()}`,
+      title,
+      html,
+      collections: cols,
+      tags: [],
+      createdAt: new Date().toISOString()
+    });
+    await Storage.saveOutbox(state.outbox);
+    renderStatusPill();
+    showToast(`Offline: nota "${title}" salva na fila para enviar ao reconectar.`);
+    return;
+  }
+
+  setSyncingUI(true, "Criando nota no Zotero...", false);
   try {
     const client = new ZoteroApiClient(state.settings.apiKey);
-    const cols = state.scopeCollectionKey ? [state.scopeCollectionKey] : [];
     await client.createNote(state.cache.libraryKey, html, cols);
     showToast(`Nota "${title}" criada no Zotero!`);
-  } catch (err) {
-    showToast(err.message || "Erro ao criar nota no Zotero.", 4000);
+  } catch {
+    state.outbox.notes.push({
+      id: `note_${Date.now()}`,
+      title,
+      html,
+      collections: cols,
+      tags: [],
+      createdAt: new Date().toISOString()
+    });
+    await Storage.saveOutbox(state.outbox);
+    renderStatusPill();
+    showToast("Sem conexão — nota salva na fila offline para enviar depois.", 3500);
   } finally {
-    setSyncing(false);
+    setSyncingUI(false, "", false);
   }
 }
 
-// ---------- Rendering ----------
+// ---------- Backup Export / Import (JSON) ----------
 
-function renderAll() {
-  renderHeader();
-  renderSelectionBar();
-  renderInbox();
-  renderCodeTree();
-  renderDocs();
-  renderSegments();
+function exportBackupJson() {
+  if (!state.cache) return;
+  const payload = {
+    app: "qda-codes-zotero-android",
+    schemaVersion: 1,
+    exportedAt: new Date().toISOString(),
+    libraryKey: state.cache.libraryKey,
+    prefix: prefix(),
+    codebook: [...state.codebook],
+    recent: state.recent,
+    outbox: state.outbox
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `qda-codes-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+  showToast("Backup JSON exportado!");
+}
+
+async function importBackupJson(file) {
+  if (!file || !state.cache) return;
+  try {
+    const text = await file.text();
+    const data = JSON.parse(text);
+    if (data.app !== "qda-codes-zotero-android") {
+      throw new Error("Arquivo não é um backup válido do QDA Codes.");
+    }
+    if (Array.isArray(data.codebook)) {
+      rememberCodes(data.codebook);
+    }
+    if (Array.isArray(data.recent)) {
+      state.recent = [...new Set([...data.recent.filter(isCurrentCode), ...state.recent])].slice(0, MAX_RECENT);
+      Storage.saveRecent(state.cache.libraryKey, state.recent, isCurrentCode);
+    }
+    if (data.outbox?.tagOps) {
+      for (const [annKey, delta] of Object.entries(data.outbox.tagOps)) {
+        for (const t of delta.add || []) recordTagDelta(annKey, t, true);
+        for (const t of delta.remove || []) recordTagDelta(annKey, t, false);
+      }
+      reapplyOutboxToCache(state.cache);
+    }
+    if (Array.isArray(data.outbox?.notes)) {
+      const existingIds = new Set(state.outbox.notes.map((n) => n.id));
+      for (const n of data.outbox.notes) {
+        if (!existingIds.has(n.id)) state.outbox.notes.push(n);
+      }
+    }
+    await Storage.saveOutbox(state.outbox);
+    await Storage.saveLibraryCache(state.cache);
+    rebuildIndexes();
+    renderActiveTab();
+    renderStatusPill();
+    showToast("Backup importado com sucesso!");
+    if (state.online && countOutboxItems(state.outbox) > 0) {
+      flushOutbox({ silent: false });
+    }
+  } catch (err) {
+    showToast(err.message || "Falha ao importar backup.", 3500);
+  }
+}
+
+// ---------- Rendering (Lazy per-tab + Paginated) ----------
+
+function renderActiveTab() {
+  const tab = state.activeTab;
+  if (tab === "tab-inbox") renderInbox();
+  else if (tab === "tab-codes") renderCodeTree();
+  else if (tab === "tab-docs") renderDocs();
+  else if (tab === "tab-segments") renderSegments();
+  state.dirtyTabs.delete(tab);
 }
 
 function renderHeader() {
@@ -545,6 +937,31 @@ function renderHeader() {
   }
   const total = state.cache?.annotations?.length || 0;
   $("header-subtitle").textContent = `${lib.name} · ${total} anotações`;
+}
+
+function renderStatusPill() {
+  const pill = $("btn-status-pill");
+  if (!state.cache || state.settings.demoMode) {
+    pill.classList.add("hidden");
+    return;
+  }
+  const pending = countOutboxItems(state.outbox);
+
+  if (!state.online) {
+    pill.className = "status-pill offline";
+    pill.textContent = pending > 0 ? `Offline · ${pending} pend.` : "Offline";
+    pill.classList.remove("hidden");
+  } else if (state.flushing) {
+    pill.className = "status-pill saving";
+    pill.textContent = "Salvando…";
+    pill.classList.remove("hidden");
+  } else if (pending > 0) {
+    pill.className = "status-pill pending";
+    pill.textContent = `${pending} pend.`;
+    pill.classList.remove("hidden");
+  } else {
+    pill.classList.add("hidden");
+  }
 }
 
 function renderSelectionBar() {
@@ -570,7 +987,6 @@ function renderInbox() {
   const uncodedCount = allAnns.filter((a) => getAnnotationCodes(a, prefix()).length === 0).length;
   $("badge-uncoded").textContent = String(uncodedCount);
 
-  // Document filter dropdown
   const select = $("inbox-doc-filter");
   const prevVal = state.inboxDocKey;
   select.innerHTML = `<option value="">Todos os documentos (${state.docsList.length})</option>`;
@@ -582,7 +998,6 @@ function renderInbox() {
   }
   select.value = prevVal;
 
-  // Repeat quickbar
   const lastCode = state.recent[0];
   const quickbar = $("repeat-quickbar");
   if (lastCode) {
@@ -592,7 +1007,6 @@ function renderInbox() {
     quickbar.classList.add("hidden");
   }
 
-  // Filter & sort annotations (newest first)
   let list = allAnns.filter((ann) => {
     const codes = getAnnotationCodes(ann, prefix());
     if (state.inboxFilter === "uncoded" && codes.length > 0) return false;
@@ -621,14 +1035,35 @@ function renderInbox() {
     return;
   }
 
-  for (const ann of list) {
-    container.appendChild(createAnnotationCard(ann, null, true));
+  const frag = document.createDocumentFragment();
+  const slice = list.slice(0, state.inboxLimit);
+  for (const ann of slice) {
+    frag.appendChild(createAnnotationCard(ann, null, true));
   }
+
+  if (list.length > state.inboxLimit) {
+    const rem = list.length - state.inboxLimit;
+    const moreBtn = document.createElement("button");
+    moreBtn.className = "load-more-btn";
+    moreBtn.textContent = `Carregar mais (${rem} restantes)`;
+    moreBtn.addEventListener("click", () => {
+      state.inboxLimit += PAGE_SIZE;
+      renderInbox();
+    });
+    frag.appendChild(moreBtn);
+  }
+
+  container.appendChild(frag);
 }
 
 function createAnnotationCard(ann, parsedSearch = null, showWorkHeader = false) {
   const card = document.createElement("article");
-  card.className = "ann-card" + (state.selectedAnnKeys.has(ann.key) ? " selected" : "");
+  const isPending = Boolean(state.outbox?.tagOps?.[ann.key]);
+  card.className =
+    "ann-card" +
+    (state.selectedAnnKeys.has(ann.key) ? " selected" : "") +
+    (isPending ? " pending-sync" : "");
+  card.dataset.annKey = ann.key;
   card.style.borderLeftColor = ann.data?.annotationColor || "#ffd400";
 
   const work = state.workByAnnKey.get(ann.key);
@@ -700,8 +1135,10 @@ function createAnnotationCard(ann, parsedSearch = null, showWorkHeader = false) 
     chip.addEventListener("click", (e) => {
       e.stopPropagation();
       state.selectedCodePaths = new Set([codeKey(c, prefix())]);
+      state.segmentsLimit = PAGE_SIZE;
+      state.dirtyTabs.add("tab-codes");
+      state.dirtyTabs.add("tab-segments");
       switchTab("tab-segments");
-      renderAll();
     });
     chipsWrap.appendChild(chip);
   }
@@ -717,8 +1154,8 @@ function createAnnotationCard(ann, parsedSearch = null, showWorkHeader = false) 
     repBtn.title = `Aplicar ${codePathLabel(lastCode, prefix())}`;
     repBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      toggleCodeOnAnnotations([ann.key], lastCode, true);
-      showToast(`Aplicado: ${codePathLabel(lastCode, prefix())}`);
+      toggleCodeInstant([ann.key], lastCode, true);
+      showToast(`Aplicado: ${codePathLabel(lastCode, prefix())}`, 1500);
     });
     actions.appendChild(repBtn);
   }
@@ -773,6 +1210,7 @@ function renderCodeTree() {
     return;
   }
 
+  const frag = document.createDocumentFragment();
   let renderedAny = false;
 
   function matchesSubtree(node) {
@@ -842,11 +1280,12 @@ function renderCodeTree() {
       } else {
         state.selectedCodePaths.add(pathKey);
       }
+      state.segmentsLimit = PAGE_SIZE;
+      state.dirtyTabs.add("tab-segments");
       renderCodeTree();
-      renderSegments();
     });
 
-    container.appendChild(row);
+    frag.appendChild(row);
 
     if (hasChildren && isExpanded) {
       for (const child of node.children.values()) {
@@ -861,11 +1300,12 @@ function renderCodeTree() {
 
   if (!renderedAny) {
     container.innerHTML = `<div class="empty-state">Nenhum código corresponde ao filtro atual.</div>`;
+  } else {
+    container.appendChild(frag);
   }
 }
 
 function renderDocs() {
-  // Scope selector (Collections)
   const scopeSelect = $("scope-select");
   const prevScope = state.scopeCollectionKey;
   scopeSelect.innerHTML = `<option value="">Escopo: Toda a biblioteca</option>`;
@@ -892,7 +1332,6 @@ function renderDocs() {
   appendColOptions("", 0);
   scopeSelect.value = prevScope;
 
-  // Filter docs in scope
   const scopedAnns = annotationsInScope();
   const scopedDocKeys = new Set(scopedAnns.map((a) => state.workByAnnKey.get(a.key)?.key).filter(Boolean));
   const filterNorm = normalizeText(state.docFilter.trim());
@@ -917,6 +1356,7 @@ function renderDocs() {
     return;
   }
 
+  const frag = document.createDocumentFragment();
   for (const doc of visibleDocs) {
     const active = state.activeDocKeys.has(doc.key);
     const row = document.createElement("div");
@@ -943,23 +1383,24 @@ function renderDocs() {
     row.appendChild(counts);
 
     row.addEventListener("click", () => toggleDocActive(doc.key));
-    listEl.appendChild(row);
+    frag.appendChild(row);
   }
+  listEl.appendChild(frag);
 }
 
 function toggleDocActive(docKey) {
   if (state.activeDocKeys.has(docKey)) state.activeDocKeys.delete(docKey);
   else state.activeDocKeys.add(docKey);
+  state.dirtyTabs.add("tab-codes");
+  state.dirtyTabs.add("tab-segments");
+  state.segmentsLimit = PAGE_SIZE;
   renderDocs();
-  renderCodeTree();
-  renderSegments();
 }
 
 function getFilteredSegments() {
   const activeAnns = annotationsInActiveDocs();
   const parsed = parseSearchQuery(state.segmentSearchRaw);
 
-  // Build allowed full code set if specific codes are selected
   let allowedCodes = null;
   if (state.selectedCodePaths.size > 0) {
     allowedCodes = new Set();
@@ -982,7 +1423,6 @@ function getFilteredSegments() {
     if (allowedCodes) {
       if (!codes.some((c) => allowedCodes.has(c))) return false;
     } else {
-      // With no code picked, show every coded segment (matching desktop panel.js)
       if (codes.length === 0) return false;
     }
 
@@ -1008,7 +1448,6 @@ function renderSegments() {
   $("segments-count").textContent =
     segments.length === 1 ? "1 segmento" : `${segments.length} segmentos`;
 
-  // Context chips showing active code/doc filters
   const ctxWrap = $("segments-context-chips");
   ctxWrap.innerHTML = "";
   for (const pathKey of state.selectedCodePaths) {
@@ -1017,7 +1456,7 @@ function renderSegments() {
     chip.textContent = `${pathKey.replace(/\//g, " › ")} ✕`;
     chip.addEventListener("click", () => {
       state.selectedCodePaths.delete(pathKey);
-      renderCodeTree();
+      state.dirtyTabs.add("tab-codes");
       renderSegments();
     });
     ctxWrap.appendChild(chip);
@@ -1028,8 +1467,8 @@ function renderSegments() {
     chip.textContent = `${state.activeDocKeys.size} doc(s) ativo(s) ✕`;
     chip.addEventListener("click", () => {
       state.activeDocKeys.clear();
-      renderDocs();
-      renderCodeTree();
+      state.dirtyTabs.add("tab-docs");
+      state.dirtyTabs.add("tab-codes");
       renderSegments();
     });
     ctxWrap.appendChild(chip);
@@ -1043,15 +1482,35 @@ function renderSegments() {
   }
 
   const grouped = groupSegmentsByWork(segments, state.workByAnnKey);
+  const frag = document.createDocumentFragment();
+  let shown = 0;
+
   for (const { work, items } of grouped) {
+    if (shown >= state.segmentsLimit) break;
     const header = document.createElement("div");
     header.className = "work-group-header";
     header.textContent = formatWorkHeader(work);
-    listEl.appendChild(header);
+    frag.appendChild(header);
     for (const ann of items) {
-      listEl.appendChild(createAnnotationCard(ann, parsed, false));
+      if (shown >= state.segmentsLimit) break;
+      frag.appendChild(createAnnotationCard(ann, parsed, false));
+      shown++;
     }
   }
+
+  if (segments.length > shown) {
+    const rem = segments.length - shown;
+    const moreBtn = document.createElement("button");
+    moreBtn.className = "load-more-btn";
+    moreBtn.textContent = `Carregar mais (${rem} restantes)`;
+    moreBtn.addEventListener("click", () => {
+      state.segmentsLimit += PAGE_SIZE;
+      renderSegments();
+    });
+    frag.appendChild(moreBtn);
+  }
+
+  listEl.appendChild(frag);
 }
 
 // ---------- Hierarchical Code Picker Bottom Sheet ----------
@@ -1062,10 +1521,11 @@ function openCodePicker(annKeys) {
   state.pickerTargetKeys = [...annKeys];
   state.pickerPath = [];
   state.pickerSearch = "";
+  state.pickerDirty = false;
   $("picker-search").value = "";
   $("picker-title").textContent =
     annKeys.length === 1 ? "Codificar anotação" : `Codificar ${annKeys.length} anotações`;
-  $("picker-subtitle").textContent = "Toque para aplicar/remover — o seletor permanece aberto";
+  $("picker-subtitle").textContent = "Toque para aplicar/remover — resposta imediata";
   $("picker-backdrop").classList.remove("hidden");
   renderPicker();
 }
@@ -1073,14 +1533,28 @@ function openCodePicker(annKeys) {
 function closeCodePicker() {
   state.pickerOpen = false;
   $("picker-backdrop").classList.add("hidden");
+
+  if (state.pickerDirty) {
+    state.pickerDirty = false;
+    rebuildIndexes();
+    renderActiveTab();
+    renderSelectionBar();
+    // Flush queued changes right away in background
+    scheduleFlush(true);
+  }
 }
 
 function pickerTagState(codeTag) {
-  const keySet = new Set(state.pickerTargetKeys);
-  const targets = (state.cache?.annotations || []).filter((a) => keySet.has(a.key));
-  const withTag = targets.filter((a) => hasTag(a, codeTag)).length;
+  let total = 0;
+  let withTag = 0;
+  for (const key of state.pickerTargetKeys) {
+    const ann = state.annByKey.get(key);
+    if (!ann) continue;
+    total++;
+    if (hasTag(ann, codeTag)) withTag++;
+  }
   if (withTag === 0) return "none";
-  if (withTag === targets.length) return "all";
+  if (withTag === total) return "all";
   return "some";
 }
 
@@ -1088,7 +1562,6 @@ function renderPicker() {
   const codes = allCodes();
   const root = buildCodeTree(codes, prefix());
 
-  // Recent quick chips
   const recWrap = $("picker-recent");
   const validRecents = state.recent.filter((c) => codes.includes(c)).slice(0, 6);
   if (validRecents.length && !state.pickerSearch.trim()) {
@@ -1098,8 +1571,11 @@ function renderPicker() {
       const st = pickerTagState(code);
       const btn = document.createElement("button");
       btn.className = "chip" + (st === "all" ? " active" : "");
+      btn.dataset.code = code;
       btn.textContent = `${st === "all" ? "✓ " : st === "some" ? "– " : ""}${codePathLabel(code, prefix())}`;
-      btn.addEventListener("click", () => toggleCodeOnAnnotations(state.pickerTargetKeys, code));
+      btn.addEventListener("click", () =>
+        toggleCodeInstant(state.pickerTargetKeys, code, null, { fromPicker: true })
+      );
       recWrap.appendChild(btn);
     }
   } else {
@@ -1110,36 +1586,41 @@ function renderPicker() {
   listEl.innerHTML = "";
   const query = state.pickerSearch.trim();
 
-  // Search mode (across all levels, accent-insensitive)
   if (query) {
     $("picker-breadcrumb").classList.add("hidden");
     const normQ = normalizeText(query);
     const matches = codes
       .filter((c) => normalizeText(codeLabel(c, prefix())).includes(normQ))
-      .sort((a, b) => codePathLabel(a, prefix()).localeCompare(codePathLabel(b, prefix()), undefined, { sensitivity: "base" }));
+      .sort((a, b) =>
+        codePathLabel(a, prefix()).localeCompare(codePathLabel(b, prefix()), undefined, {
+          sensitivity: "base"
+        })
+      );
 
+    const frag = document.createDocumentFragment();
     for (const code of matches) {
-      listEl.appendChild(createPickerCodeRow(codePathLabel(code, prefix()), code, false, null));
+      frag.appendChild(createPickerCodeRow(codePathLabel(code, prefix()), code, false, null));
     }
 
     const candidate = makeCode(query, codes, prefix());
-    const exactExists = candidate && codes.some((c) => codeKey(c, prefix()) === codeKey(candidate, prefix()));
+    const exactExists =
+      candidate && codes.some((c) => codeKey(c, prefix()) === codeKey(candidate, prefix()));
     if (candidate && !exactExists) {
       const createRow = document.createElement("div");
       createRow.className = "picker-row picker-create";
       createRow.textContent = `+ Criar código "${codePathLabel(candidate, prefix())}" e aplicar`;
-      createRow.addEventListener("click", async () => {
-        await toggleCodeOnAnnotations(state.pickerTargetKeys, candidate, true);
+      createRow.addEventListener("click", () => {
+        toggleCodeInstant(state.pickerTargetKeys, candidate, true, { fromPicker: true });
         state.pickerSearch = "";
         $("picker-search").value = "";
         renderPicker();
       });
-      listEl.appendChild(createRow);
+      frag.appendChild(createRow);
     }
+    listEl.appendChild(frag);
     return;
   }
 
-  // Breadcrumb navigation
   const crumbWrap = $("picker-breadcrumb");
   if (state.pickerPath.length > 0) {
     crumbWrap.classList.remove("hidden");
@@ -1170,7 +1651,6 @@ function renderPicker() {
     crumbWrap.classList.add("hidden");
   }
 
-  // Walk to current node
   let node = root;
   for (const part of state.pickerPath) {
     node = node.children.get(part.toLowerCase());
@@ -1181,9 +1661,9 @@ function renderPicker() {
     }
   }
 
-  // If current branch is also a code itself, show "(o próprio)" at top
+  const frag = document.createDocumentFragment();
   if (node !== root && node.code) {
-    listEl.appendChild(createPickerCodeRow(`${node.name} (o próprio)`, node.code, false, null));
+    frag.appendChild(createPickerCodeRow(`${node.name} (o próprio)`, node.code, false, null));
   }
 
   if (node.children.size === 0 && !node.code) {
@@ -1194,13 +1674,14 @@ function renderPicker() {
   for (const child of node.children.values()) {
     const hasKids = child.children.size > 0;
     const codeForRow = child.code || makeCode(child.path, codes, prefix());
-    listEl.appendChild(
+    frag.appendChild(
       createPickerCodeRow(child.name, codeForRow, hasKids, () => {
         state.pickerPath = [...state.pickerPath, child.name];
         renderPicker();
       })
     );
   }
+  listEl.appendChild(frag);
 }
 
 function createPickerCodeRow(label, codeTag, hasChildren, onDrill) {
@@ -1210,11 +1691,12 @@ function createPickerCodeRow(label, codeTag, hasChildren, onDrill) {
 
   const check = document.createElement("button");
   check.className = "picker-check" + (st === "all" ? " all" : st === "some" ? " some" : "");
+  check.dataset.code = codeTag;
   check.textContent = st === "all" ? "✓" : st === "some" ? "–" : "";
   check.title = "Aplicar / remover este código";
   check.addEventListener("click", (e) => {
     e.stopPropagation();
-    toggleCodeOnAnnotations(state.pickerTargetKeys, codeTag);
+    toggleCodeInstant(state.pickerTargetKeys, codeTag, null, { fromPicker: true });
   });
   row.appendChild(check);
 
@@ -1234,7 +1716,9 @@ function createPickerCodeRow(label, codeTag, hasChildren, onDrill) {
     row.appendChild(drill);
     row.addEventListener("click", onDrill);
   } else {
-    row.addEventListener("click", () => toggleCodeOnAnnotations(state.pickerTargetKeys, codeTag));
+    row.addEventListener("click", () =>
+      toggleCodeInstant(state.pickerTargetKeys, codeTag, null, { fromPicker: true })
+    );
   }
 
   return row;
@@ -1268,13 +1752,15 @@ function openSettings() {
     libSel.appendChild(opt);
   }
   libSel.value = state.settings.activeLibraryKey;
+  $("set-autosync").value = String(state.settings.autoSyncSeconds ?? 20);
   $("set-prefix").value = state.settings.prefix || "cod:";
   $("set-theme").value = state.settings.theme || "auto";
 
   const lastSync = state.cache?.lastSyncAt
     ? new Date(state.cache.lastSyncAt).toLocaleString("pt-BR")
     : "nunca";
-  $("set-sync-info").textContent = `Última sincronização: ${lastSync} · Versão local: ${state.cache?.lastVersion || 0}`;
+  const pending = countOutboxItems(state.outbox);
+  $("set-sync-info").textContent = `Último sync: ${lastSync} · Versão: ${state.cache?.lastVersion || 0} · Pendências offline: ${pending}`;
 
   $("settings-backdrop").classList.remove("hidden");
 }
@@ -1291,11 +1777,38 @@ function switchTab(tabId) {
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tabId);
   });
+  if (state.dirtyTabs.has(tabId)) {
+    renderActiveTab();
+  }
 }
 
 // ---------- Event Wiring ----------
 
 function wireEvents() {
+  // Network & visibility lifecycle for offline queue + silent auto-sync
+  window.addEventListener("online", () => {
+    state.online = true;
+    renderStatusPill();
+    showToast("Conexão restabelecida — sincronizando…", 2000);
+    flushOutbox({ silent: false }).then(() => performSync({ full: false, silent: true }));
+  });
+
+  window.addEventListener("offline", () => {
+    state.online = false;
+    renderStatusPill();
+    showToast("Modo offline ativo — suas alterações serão salvas localmente.", 3000);
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      triggerFocusAutoSync();
+    }
+  });
+
+  window.addEventListener("focus", () => {
+    triggerFocusAutoSync();
+  });
+
   // Setup
   $("btn-setup-connect").addEventListener("click", () => connectWithKey($("setup-api-key").value));
   $("setup-api-key").addEventListener("keydown", (e) => {
@@ -1304,8 +1817,15 @@ function wireEvents() {
   $("btn-setup-demo").addEventListener("click", startDemoMode);
 
   // Header
-  $("btn-sync").addEventListener("click", () => performSync(false));
+  $("btn-sync").addEventListener("click", () => performSync({ full: false, silent: false }));
   $("btn-settings").addEventListener("click", openSettings);
+  $("btn-status-pill").addEventListener("click", () => {
+    if (!state.online) {
+      showToast("Sem internet. As alterações pendentes serão enviadas assim que reconectar.", 3200);
+    } else {
+      flushOutbox({ silent: false });
+    }
+  });
 
   // Bottom nav
   document.querySelectorAll(".nav-item").forEach((btn) => {
@@ -1315,24 +1835,25 @@ function wireEvents() {
   // Selection bar
   $("btn-sel-clear").addEventListener("click", () => {
     state.selectedAnnKeys.clear();
-    renderAll();
+    renderSelectionBar();
+    renderActiveTab();
   });
   $("btn-sel-code").addEventListener("click", () => openCodePicker([...state.selectedAnnKeys]));
   $("btn-sel-repeat").addEventListener("click", () => {
     const last = state.recent[0];
     if (last) {
-      toggleCodeOnAnnotations([...state.selectedAnnKeys], last, true);
-      showToast(`Aplicado: ${codePathLabel(last, prefix())}`);
+      toggleCodeInstant([...state.selectedAnnKeys], last, true);
+      showToast(`Aplicado: ${codePathLabel(last, prefix())}`, 1800);
     }
   });
   $("btn-sel-copy").addEventListener("click", async () => {
-    const segs = (state.cache?.annotations || []).filter((a) => state.selectedAnnKeys.has(a.key));
+    const segs = [...state.selectedAnnKeys].map((k) => state.annByKey.get(k)).filter(Boolean);
     const txt = formatSegmentsAsText(segs, state.workByAnnKey, prefix());
     await navigator.clipboard.writeText(txt);
     showToast(`${segs.length} segmento(s) copiado(s)!`);
   });
   $("btn-sel-note").addEventListener("click", () => {
-    const segs = (state.cache?.annotations || []).filter((a) => state.selectedAnnKeys.has(a.key));
+    const segs = [...state.selectedAnnKeys].map((k) => state.annByKey.get(k)).filter(Boolean);
     createZoteroNoteFromSegments(segs);
   });
 
@@ -1342,11 +1863,13 @@ function wireEvents() {
       document.querySelectorAll("#inbox-filter-chips .chip").forEach((c) => c.classList.remove("active"));
       chip.classList.add("active");
       state.inboxFilter = chip.dataset.filter;
+      state.inboxLimit = PAGE_SIZE;
       renderInbox();
     });
   });
   $("inbox-doc-filter").addEventListener("change", (e) => {
     state.inboxDocKey = e.target.value;
+    state.inboxLimit = PAGE_SIZE;
     renderInbox();
   });
   $("btn-inbox-select-all").addEventListener("click", () => {
@@ -1404,18 +1927,22 @@ function wireEvents() {
     renderCodeTree();
     showToast("Códigos sem uso removidos do codebook.");
   });
-  $("btn-view-selected-segments").addEventListener("click", () => switchTab("tab-segments"));
+  $("btn-view-selected-segments").addEventListener("click", () => {
+    state.dirtyTabs.add("tab-segments");
+    switchTab("tab-segments");
+  });
   $("btn-clear-selected-codes").addEventListener("click", () => {
     state.selectedCodePaths.clear();
+    state.dirtyTabs.add("tab-segments");
     renderCodeTree();
-    renderSegments();
   });
 
   // Docs tab
   $("scope-select").addEventListener("change", (e) => {
     state.scopeCollectionKey = e.target.value;
     state.activeDocKeys.clear();
-    renderAll();
+    markAllTabsDirty();
+    renderDocs();
   });
   $("doc-filter-input").addEventListener("input", (e) => {
     state.docFilter = e.target.value;
@@ -1428,24 +1955,26 @@ function wireEvents() {
         state.activeDocKeys.add(d.key);
       }
     }
+    state.dirtyTabs.add("tab-codes");
+    state.dirtyTabs.add("tab-segments");
     renderDocs();
-    renderCodeTree();
-    renderSegments();
   });
   $("btn-docs-none").addEventListener("click", () => {
     state.activeDocKeys.clear();
+    state.dirtyTabs.add("tab-codes");
+    state.dirtyTabs.add("tab-segments");
     renderDocs();
-    renderCodeTree();
-    renderSegments();
   });
 
   // Segments tab
   $("segment-search").addEventListener("input", (e) => {
     state.segmentSearchRaw = e.target.value;
+    state.segmentsLimit = PAGE_SIZE;
     renderSegments();
   });
   $("chk-include-subcodes").addEventListener("change", (e) => {
     state.includeSubcodes = e.target.checked;
+    state.segmentsLimit = PAGE_SIZE;
     renderSegments();
   });
   $("btn-seg-copy-all").addEventListener("click", async () => {
@@ -1479,6 +2008,15 @@ function wireEvents() {
     closeSettings();
     await loadActiveLibraryAndShow(true);
   });
+  $("set-autosync").addEventListener("change", (e) => {
+    state.settings = Storage.saveSettings({ autoSyncSeconds: Number(e.target.value) });
+    setupAutoSync();
+    showToast(
+      Number(e.target.value) > 0
+        ? `Sincronização automática: a cada ${e.target.value}s`
+        : "Sincronização automática desligada"
+    );
+  });
   $("set-prefix").addEventListener("change", (e) => {
     const next = (e.target.value || "").trim() || "cod:";
     state.settings = Storage.saveSettings({ prefix: next });
@@ -1487,16 +2025,23 @@ function wireEvents() {
       state.recent = Storage.getRecent(state.cache.libraryKey, isCurrentCode);
     }
     rebuildIndexes();
-    renderAll();
+    renderActiveTab();
     showToast(`Prefixo alterado para "${next}"`);
   });
   $("set-theme").addEventListener("change", (e) => {
     state.settings = Storage.saveSettings({ theme: e.target.value });
     applyTheme(e.target.value);
   });
+  $("btn-export-backup").addEventListener("click", exportBackupJson);
+  $("btn-import-backup").addEventListener("click", () => $("input-import-backup").click());
+  $("input-import-backup").addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    if (file) importBackupJson(file);
+    e.target.value = "";
+  });
   $("btn-full-resync").addEventListener("click", () => {
     closeSettings();
-    performSync(true);
+    performSync({ full: true, silent: false });
   });
   $("btn-disconnect").addEventListener("click", async () => {
     if (!confirm("Desconectar esta conta Zotero deste aparelho?")) return;
@@ -1504,11 +2049,14 @@ function wireEvents() {
     Storage.clearCredentials();
     state.settings = Storage.getSettings();
     state.cache = null;
+    state.outbox = emptyOutbox("");
+    setupAutoSync();
     closeSettings();
     $("main-app").classList.add("hidden");
     $("bottom-nav").classList.add("hidden");
     $("setup-view").classList.remove("hidden");
     $("header-subtitle").textContent = "Não conectado";
+    renderStatusPill();
   });
 
   // Prompt modal

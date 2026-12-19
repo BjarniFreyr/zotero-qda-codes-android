@@ -1,24 +1,54 @@
 // IndexedDB + localStorage persistence for QDA Codes Android
+// Includes offline Outbox queue (tag deltas + pending notes) and JSON backup helpers
 
 const DB_NAME = "qda_codes_zotero_android";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_LIBRARIES = "libraries";
+const STORE_OUTBOX = "outbox";
 const SETTINGS_KEY = "qda_codes_settings_v1";
 const CODEBOOK_KEY = "qda_codes_codebook_v1";
 const RECENT_KEY = "qda_codes_recent_v1";
 
+let dbPromise = null;
+
 function openDB() {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_LIBRARIES)) {
-        db.createObjectStore(STORE_LIBRARIES, { keyPath: "libraryKey" });
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
+  if (!dbPromise) {
+    dbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_LIBRARIES)) {
+          db.createObjectStore(STORE_LIBRARIES, { keyPath: "libraryKey" });
+        }
+        if (!db.objectStoreNames.contains(STORE_OUTBOX)) {
+          db.createObjectStore(STORE_OUTBOX, { keyPath: "libraryKey" });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => {
+        dbPromise = null;
+        reject(req.error);
+      };
+    });
+  }
+  return dbPromise;
+}
+
+export function emptyOutbox(libraryKey) {
+  return {
+    libraryKey,
+    // { [annKey]: { add: string[], remove: string[] } }
+    tagOps: {},
+    // [{ id, title, html, collections, tags, createdAt }]
+    notes: []
+  };
+}
+
+export function countOutboxItems(outbox) {
+  if (!outbox) return 0;
+  const tagCount = Object.keys(outbox.tagOps || {}).length;
+  const noteCount = (outbox.notes || []).length;
+  return tagCount + noteCount;
 }
 
 export const Storage = {
@@ -30,10 +60,11 @@ export const Storage = {
         apiKey: "",
         userId: "",
         username: "",
-        activeLibraryKey: "", // e.g. "user/12345" or "group/67890"
-        libraries: [], // [{ key, name, type, id, editable }]
+        activeLibraryKey: "",
+        libraries: [],
         prefix: "cod:",
-        theme: "auto", // "auto" | "light" | "dark"
+        theme: "auto",
+        autoSyncSeconds: 20, // 0 = off, else interval in seconds
         demoMode: false,
         ...parsed
       };
@@ -46,6 +77,7 @@ export const Storage = {
         libraries: [],
         prefix: "cod:",
         theme: "auto",
+        autoSyncSeconds: 20,
         demoMode: false
       };
     }
@@ -73,7 +105,6 @@ export const Storage = {
     );
   },
 
-  // Codebook & recent codes stored per libraryKey, preserving entries for other prefixes
   _readMap(storageKey) {
     try {
       const raw = localStorage.getItem(storageKey);
@@ -135,8 +166,31 @@ export const Storage = {
   async deleteLibraryCache(libraryKey) {
     const db = await openDB();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_LIBRARIES, "readwrite");
+      const tx = db.transaction([STORE_LIBRARIES, STORE_OUTBOX], "readwrite");
       tx.objectStore(STORE_LIBRARIES).delete(libraryKey);
+      tx.objectStore(STORE_OUTBOX).delete(libraryKey);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  },
+
+  async loadOutbox(libraryKey) {
+    if (!libraryKey) return emptyOutbox("");
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_OUTBOX, "readonly");
+      const req = tx.objectStore(STORE_OUTBOX).get(libraryKey);
+      req.onsuccess = () => resolve(req.result || emptyOutbox(libraryKey));
+      req.onerror = () => reject(req.error);
+    });
+  },
+
+  async saveOutbox(outbox) {
+    if (!outbox?.libraryKey) return;
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_OUTBOX, "readwrite");
+      tx.objectStore(STORE_OUTBOX).put(outbox);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });

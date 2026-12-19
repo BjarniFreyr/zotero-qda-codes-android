@@ -113,8 +113,13 @@ function isEditable() {
   return lib ? lib.editable : false;
 }
 
+function libraryCodeTags() {
+  return (state.cache?.libraryTags || []).filter((t) => isCurrentCode(t));
+}
+
 function allCodes() {
   const set = new Set(state.codebook);
+  for (const t of libraryCodeTags()) set.add(t);
   for (const ann of state.cache?.annotations || []) {
     for (const c of getAnnotationCodes(ann, prefix())) set.add(c);
   }
@@ -122,7 +127,7 @@ function allCodes() {
 }
 
 function usedCodesSet() {
-  const used = new Set();
+  const used = new Set(libraryCodeTags());
   for (const ann of state.cache?.annotations || []) {
     for (const c of getAnnotationCodes(ann, prefix())) used.add(c);
   }
@@ -479,8 +484,9 @@ async function performSync({ full = false, silent = false } = {}) {
 
   const client = new ZoteroApiClient(state.settings.apiKey);
 
-  // Fast 304 check for silent automatic syncs
-  if (silent && !full && state.cache?.lastVersion > 0) {
+  // Fast 304 check for silent automatic syncs (skip if libraryTags has never been fetched yet)
+  const needsTagsFetch = !Array.isArray(state.cache?.libraryTags);
+  if (silent && !full && !needsTagsFetch && state.cache?.lastVersion > 0) {
     try {
       const changed = await client.hasLibraryChanged(
         state.settings.activeLibraryKey,
@@ -639,6 +645,8 @@ async function loadActiveLibraryAndShow(shouldSync) {
 
   if (shouldSync && !state.settings.demoMode) {
     await performSync({ full: false, silent: false });
+  } else if (!state.settings.demoMode && state.online && !Array.isArray(state.cache?.libraryTags)) {
+    performSync({ full: false, silent: true });
   } else if (countOutboxItems(state.outbox) > 0 && state.online) {
     flushOutbox({ silent: true });
   }

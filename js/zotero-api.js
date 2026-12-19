@@ -255,6 +255,18 @@ export class ZoteroApiClient {
       for (const w of fetchedWorks) worksMap.set(w.key, w);
     }
 
+    // 5. Fetch all tags in the library (so cod: tags on non-annotation items, such as a codebook item/note, also appear)
+    if (onStatus) onStatus("Carregando tags da biblioteca...");
+    let libraryTags = existingCache?.libraryTags || [];
+    try {
+      const { items: rawTags } = await this.fetchAllPages(`/${libraryKey}/tags`);
+      libraryTags = rawTags
+        .map((t) => (typeof t === "string" ? t : t?.tag))
+        .filter(Boolean);
+    } catch {
+      // Keep previously cached tags if /tags temporarily fails
+    }
+
     const lastVersion = Math.max(since, colVer, annVer);
 
     return {
@@ -265,7 +277,8 @@ export class ZoteroApiClient {
         collections: [...collectionsMap.values()],
         annotations: [...annotationsMap.values()],
         attachments: [...attachmentsMap.values()],
-        works: [...worksMap.values()]
+        works: [...worksMap.values()],
+        libraryTags
       },
       changedAnnotationCount
     };

@@ -33,7 +33,7 @@ import {
 const $ = (id) => document.getElementById(id);
 const PAGE_SIZE = 60;
 const FLUSH_DEBOUNCE_MS = 700;
-const FOCUS_SYNC_COOLDOWN_MS = 4000;
+const FOCUS_SYNC_COOLDOWN_MS = 1500;
 
 const state = {
   settings: Storage.getSettings(),

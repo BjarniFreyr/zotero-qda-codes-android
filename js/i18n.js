@@ -129,6 +129,7 @@ export const STRINGS = {
     activeLibraryLabel: "Active library",
     readOnlySuffix: " (read-only)",
     autoSyncLabel: "Auto-sync",
+    autoSync5: "Every 5 seconds + on return to app",
     autoSync15: "Every 15 seconds + on return to app",
     autoSync20: "Every 20 seconds + on return to app",
     autoSync30: "Every 30 seconds + on return to app",
@@ -149,7 +150,7 @@ export const STRINGS = {
     accountCacheLabel: "Account & cache",
     fullResync: "Resync everything",
     disconnectAccount: "Disconnect account",
-    syncInfoLine: 'App v5 · "{prefix}" tags in library: {tags} · Last sync: {last} · Pending: {pending}',
+    syncInfoLine: 'App v6 · "{prefix}" tags in library: {tags} · Last sync: {last} · Pending: {pending}',
     never: "never",
 
     // Modals & toasts
@@ -318,6 +319,7 @@ export const STRINGS = {
     activeLibraryLabel: "Biblioteca ativa",
     readOnlySuffix: " (somente leitura)",
     autoSyncLabel: "Sincronização automática",
+    autoSync5: "A cada 5 segundos + ao voltar para o app",
     autoSync15: "A cada 15 segundos + ao voltar para o app",
     autoSync20: "A cada 20 segundos + ao voltar para o app",
     autoSync30: "A cada 30 segundos + ao voltar para o app",
@@ -338,7 +340,7 @@ export const STRINGS = {
     accountCacheLabel: "Conta e cache",
     fullResync: "Ressincronizar tudo",
     disconnectAccount: "Desconectar conta",
-    syncInfoLine: 'App v5 · Tags "{prefix}" na biblioteca: {tags} · Último sync: {last} · Pendências: {pending}',
+    syncInfoLine: 'App v6 · Tags "{prefix}" na biblioteca: {tags} · Último sync: {last} · Pendências: {pending}',
     never: "nunca",
 
     // Modals & toasts

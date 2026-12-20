@@ -146,43 +146,69 @@ export class ZoteroApiClient {
     return { items, lastVersion };
   }
 
+  async fetchLibraryTags(libraryKey, prefix = "cod:", fallbackTags = []) {
+    const qParam = prefix ? `?q=${encodeURIComponent(prefix)}` : "";
+    try {
+      let { items: rawTags } = await this.fetchAllPages(`/${libraryKey}/tags${qParam}`);
+      if (!rawTags.length && qParam) {
+        const fallback = await this.fetchAllPages(`/${libraryKey}/items/tags${qParam}`);
+        rawTags = fallback.items;
+      }
+      return rawTags
+        .map((t) => (typeof t === "string" ? t : t?.tag))
+        .filter(Boolean);
+    } catch (e) {
+      console.warn("Failed to fetch library /tags:", e);
+      return fallbackTags;
+    }
+  }
+
   async syncLibrary(libraryKey, existingCache = null, onStatus = null, prefix = "cod:") {
     const since = existingCache?.lastVersion || 0;
     const isIncremental = since > 0;
 
     if (onStatus) {
-      onStatus(isIncremental ? "Verificando atualizações..." : "Carregando coleções...");
+      onStatus(isIncremental ? "Checking for updates..." : "Syncing library...");
     }
+
+    const colQuery = isIncremental
+      ? `/${libraryKey}/collections?since=${since}`
+      : `/${libraryKey}/collections`;
+    const annQuery = isIncremental
+      ? `/${libraryKey}/items?itemType=annotation&since=${since}`
+      : `/${libraryKey}/items?itemType=annotation`;
+
+    // Run independent API calls in parallel to cut round-trip latency
+    const [colRes, annRes, deletedRes, parentsRes, libraryTags] = await Promise.all([
+      this.fetchAllPages(colQuery),
+      this.fetchAllPages(annQuery, (loaded, total) => {
+        if (onStatus && total) onStatus(`Downloading annotations (${loaded}/${total})...`);
+      }),
+      isIncremental
+        ? this.request(`/${libraryKey}/deleted?since=${since}`)
+            .then((r) => r.data)
+            .catch(() => null)
+        : Promise.resolve(null),
+      isIncremental
+        ? this.fetchAllPages(`/${libraryKey}/items?itemType=-annotation&since=${since}`).catch(
+            () => ({ items: [], lastVersion: 0 })
+          )
+        : Promise.resolve({ items: [], lastVersion: 0 }),
+      this.fetchLibraryTags(libraryKey, prefix, existingCache?.libraryTags || [])
+    ]);
 
     // 1. Collections
     const collectionsMap = new Map(
       (existingCache?.collections || []).map((c) => [c.key, c])
     );
-    const colQuery = isIncremental
-      ? `/${libraryKey}/collections?since=${since}`
-      : `/${libraryKey}/collections`;
-    const { items: newCols, lastVersion: colVer } = await this.fetchAllPages(colQuery);
-    for (const c of newCols) collectionsMap.set(c.key, c);
+    for (const c of colRes.items) collectionsMap.set(c.key, c);
 
     // 2. Annotations
-    if (onStatus) {
-      onStatus(isIncremental ? "Sincronizando anotações..." : "Baixando anotações...");
-    }
     const annotationsMap = new Map(
       (existingCache?.annotations || []).map((a) => [a.key, a])
     );
-    const annQuery = isIncremental
-      ? `/${libraryKey}/items?itemType=annotation&since=${since}`
-      : `/${libraryKey}/items?itemType=annotation`;
-    const { items: newAnns, lastVersion: annVer } = await this.fetchAllPages(
-      annQuery,
-      (loaded, total) => {
-        if (onStatus && total) onStatus(`Baixando anotações (${loaded}/${total})...`);
-      }
-    );
-
     let changedAnnotationCount = 0;
-    for (const a of newAnns) {
+    for (const a of annRes.items) {
       changedAnnotationCount++;
       if (a.data?.deleted) {
         annotationsMap.delete(a.key);
@@ -192,20 +218,13 @@ export class ZoteroApiClient {
     }
 
     // 3. Deleted items/collections when incremental
-    if (isIncremental) {
-      try {
-        const { data: deleted } = await this.request(`/${libraryKey}/deleted?since=${since}`);
-        if (deleted?.items) {
-          for (const k of deleted.items) {
-            if (annotationsMap.delete(k)) changedAnnotationCount++;
-          }
-        }
-        if (deleted?.collections) {
-          for (const k of deleted.collections) collectionsMap.delete(k);
-        }
-      } catch {
-        // Ignore if /deleted is unavailable
+    if (deletedRes?.items) {
+      for (const k of deletedRes.items) {
+        if (annotationsMap.delete(k)) changedAnnotationCount++;
       }
+    }
+    if (deletedRes?.collections) {
+      for (const k of deletedRes.collections) collectionsMap.delete(k);
     }
 
     // 4. Resolve parent attachments and parent bibliographic works
@@ -213,6 +232,16 @@ export class ZoteroApiClient {
       (existingCache?.attachments || []).map((a) => [a.key, a])
     );
     const worksMap = new Map((existingCache?.works || []).map((w) => [w.key, w]));
+
+    if (isIncremental && parentsRes.items.length) {
+      for (const item of parentsRes.items) {
+        if (item.data?.itemType === "attachment") {
+          if (attachmentsMap.has(item.key)) attachmentsMap.set(item.key, item);
+        } else if (worksMap.has(item.key)) {
+          worksMap.set(item.key, item);
+        }
+      }
+    }
 
     const missingAttachmentKeys = new Set();
     for (const ann of annotationsMap.values()) {
@@ -223,22 +252,9 @@ export class ZoteroApiClient {
     }
 
     if (missingAttachmentKeys.size > 0) {
-      if (onStatus) onStatus(`Carregando metadados de anexos (${missingAttachmentKeys.size})...`);
+      if (onStatus) onStatus(`Loading attachment metadata (${missingAttachmentKeys.size})...`);
       const fetchedAttachments = await this.fetchItemsByKeys(libraryKey, [...missingAttachmentKeys]);
       for (const att of fetchedAttachments) attachmentsMap.set(att.key, att);
-    }
-
-    if (isIncremental) {
-      const changedParents = await this.fetchAllPages(
-        `/${libraryKey}/items?itemType=-annotation&since=${since}`
-      );
-      for (const item of changedParents.items) {
-        if (item.data?.itemType === "attachment") {
-          if (attachmentsMap.has(item.key)) attachmentsMap.set(item.key, item);
-        } else if (worksMap.has(item.key)) {
-          worksMap.set(item.key, item);
-        }
-      }
     }
 
     const missingWorkKeys = new Set();
@@ -250,30 +266,12 @@ export class ZoteroApiClient {
     }
 
     if (missingWorkKeys.size > 0) {
-      if (onStatus) onStatus(`Carregando referências (${missingWorkKeys.size})...`);
+      if (onStatus) onStatus(`Loading references (${missingWorkKeys.size})...`);
       const fetchedWorks = await this.fetchItemsByKeys(libraryKey, [...missingWorkKeys]);
       for (const w of fetchedWorks) worksMap.set(w.key, w);
     }
 
-    // 5. Fetch library tags filtered by prefix (?q=cod:) so tags on non-annotation items
-    // (such as a codebook item/note) load in 1-2 fast requests instead of paginating thousands of unrelated tags
-    if (onStatus) onStatus(`Carregando tags (${prefix})...`);
-    let libraryTags = existingCache?.libraryTags || [];
-    const qParam = prefix ? `?q=${encodeURIComponent(prefix)}` : "";
-    try {
-      let { items: rawTags } = await this.fetchAllPages(`/${libraryKey}/tags${qParam}`);
-      if (!rawTags.length && qParam) {
-        const fallback = await this.fetchAllPages(`/${libraryKey}/items/tags${qParam}`);
-        rawTags = fallback.items;
-      }
-      libraryTags = rawTags
-        .map((t) => (typeof t === "string" ? t : t?.tag))
-        .filter(Boolean);
-    } catch (e) {
-      console.warn("Failed to fetch library /tags:", e);
-    }
-
-    const lastVersion = Math.max(since, colVer, annVer);
+    const lastVersion = Math.max(since, colRes.lastVersion, annRes.lastVersion, parentsRes.lastVersion || 0);
 
     return {
       record: {

@@ -16,6 +16,7 @@ import {
   codeParts,
   codePathLabel,
   codeKey,
+  withParentCodes,
   makeCode,
   getAnnotationCodes,
   hasTag,
@@ -172,13 +173,40 @@ function libraryCodeTags() {
   return (state.cache?.libraryTags || []).filter((tag) => isCurrentCode(tag));
 }
 
-function allCodes() {
+// The codes stored somewhere: in the local codebook, library tags, or annotations
+function storedCodes() {
   const set = new Set(state.codebook);
   for (const tag of libraryCodeTags()) set.add(tag);
   for (const ann of state.cache?.annotations || []) {
     for (const c of getAnnotationCodes(ann, prefix())) set.add(c);
   }
   return [...set];
+}
+
+// Every code of the library: stored codes plus every ancestor hierarchy level
+// ("cod:theme" when only "cod:theme/sub" is stored). Parents are derived here
+// and not saved unless given a color, memo, or pin (keepParentCodes).
+function allCodes() {
+  return withParentCodes(storedCodes(), prefix());
+}
+
+// Saves in the codebook any derived parent codes whose keys are listed, so they
+// remain even if their subcodes are later moved or deleted.
+function keepParentCodes(keys) {
+  const wanted = new Set(keys);
+  if (!wanted.size) return;
+  const stored = storedCodes();
+  const parents = withParentCodes(stored, prefix())
+    .slice(stored.length)
+    .filter((c) => wanted.has(codeKey(c, prefix())));
+  if (parents.length) {
+    rememberCodes(parents);
+  }
+}
+
+function remainingKeys(goneSet) {
+  const left = storedCodes().filter((c) => !goneSet.has(c));
+  return new Set(withParentCodes(left, prefix()).map((c) => codeKey(c, prefix())));
 }
 
 function usedCodesSet() {
@@ -191,7 +219,12 @@ function usedCodesSet() {
 
 function unusedCodes() {
   const used = usedCodesSet();
-  return [...state.codebook].filter((c) => !used.has(c));
+  const parentKeys = new Set(
+    withParentCodes([...used], prefix())
+      .slice(used.size)
+      .map((c) => codeKey(c, prefix()))
+  );
+  return [...state.codebook].filter((c) => !used.has(c) && !parentKeys.has(codeKey(c, prefix())));
 }
 
 function rememberCodes(codes) {
@@ -289,6 +322,13 @@ function mergeSyncNotesIntoState(syncNotes) {
     }
   }
 
+  // Keep parent codes that have a live color or memo (e.g. synced from desktop)
+  keepParentCodes(
+    [...state.codeMeta.entries()]
+      .filter(([, rec]) => rec && !rec.removed && (rec.color || rec.memo))
+      .map(([k]) => k)
+  );
+
   if (metaChanged) saveCodeMetaState();
   if (bookChanged) Storage.saveCodebook(state.cache.libraryKey, state.codebook, isCurrentCode);
   return metaChanged || bookChanged;
@@ -300,11 +340,12 @@ function buildLocalSyncSection() {
   for (const [k, rec] of entries) {
     meta[k] = serializeMeta(rec);
   }
-  return { codes: [...new Set(allCodes())].sort(), meta };
+  return { codes: [...new Set(storedCodes())].sort(), meta };
 }
 
 function togglePinCode(code) {
-  const idx = state.pinned.findIndex((c) => codeKey(c, prefix()) === codeKey(code, prefix()));
+  const key = codeKey(code, prefix());
+  const idx = state.pinned.findIndex((c) => codeKey(c, prefix()) === key);
   if (idx !== -1) {
     state.pinned.splice(idx, 1);
     Storage.savePinned(state.cache.libraryKey, state.pinned, isCurrentCode);
@@ -314,6 +355,7 @@ function togglePinCode(code) {
       showToast(t("maxPinnedToast"));
       return;
     }
+    keepParentCodes([key]);
     state.pinned.push(code);
     Storage.savePinned(state.cache.libraryKey, state.pinned, isCurrentCode);
     showToast(t("pinnedToast", { path: codePathLabel(code, prefix()), slot: state.pinned.length }));
@@ -1175,12 +1217,18 @@ async function deleteCodeBranch(node) {
     });
   }
 
+  const remaining = remainingKeys(delSet);
   for (const c of toDelete) {
     state.codebook.delete(c);
     const k = codeKey(c, prefix());
-    state.codeMeta.set(k, { color: null, memo: "", removed: true, updatedAt: metaTime(state.codeMeta.get(k)) });
+    if (!remaining.has(k)) {
+      state.codeMeta.set(k, { color: null, memo: "", removed: true, updatedAt: metaTime(state.codeMeta.get(k)) });
+    }
     state.selectedCodePaths.delete(k);
     state.excludedCodePaths.delete(k);
+  }
+  if (Array.isArray(state.cache?.libraryTags)) {
+    state.cache.libraryTags = state.cache.libraryTags.filter((tag) => !delSet.has(tag));
   }
   state.recent = state.recent.filter((c) => !delSet.has(c));
   state.pinned = state.pinned.filter((c) => !delSet.has(c));
@@ -2008,6 +2056,9 @@ function saveCodeMetaModal() {
     updatedAt: metaTime(prev)
   });
 
+  const keysToKeep = [];
+  if (color || memo) keysToKeep.push(pathKey);
+
   if ($("meta-apply-subcodes").checked && node.children && node.children.size > 0) {
     const descendants = collectDescendantCodes(node);
     for (const c of descendants) {
@@ -2019,9 +2070,11 @@ function saveCodeMetaModal() {
         memo: dPrev && !dPrev.removed ? dPrev.memo || "" : "",
         updatedAt: metaTime(dPrev)
       });
+      if (color) keysToKeep.push(dk);
     }
   }
 
+  if (keysToKeep.length) keepParentCodes(keysToKeep);
   saveCodeMetaState();
   markCodebookDirty();
   closeCodeMetaModal();

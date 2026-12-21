@@ -68,6 +68,33 @@ export function codeWithPath(code, path, prefix = "cod:") {
   return head + path;
 }
 
+// What new tag names start with: the prefix, plus a space when most of
+// `codes` have one ("cod: theme" or "cod:theme")
+export function newCodeHead(codes, prefix = "cod:") {
+  const withSpace = codes.filter((c) => c.charAt(prefix.length) === " ").length;
+  return prefix + (codes.length && withSpace > codes.length / 2 ? " " : "");
+}
+
+// `codes` followed by every ancestor parent missing from it
+// ("cod:theme" when only "cod:theme/sub" is stored). Parents already present
+// with different case or spacing are not duplicated.
+export function withParentCodes(codes, prefix = "cod:") {
+  const result = [...codes];
+  const keys = new Set(result.map((c) => codeKey(c, prefix)));
+  const head = newCodeHead(result, prefix);
+  for (const code of codes) {
+    const parts = codeParts(code, prefix);
+    for (let i = 1; i < parts.length; i++) {
+      const path = parts.slice(0, i).join(HIERARCHY_SEPARATOR);
+      const key = path.toLowerCase();
+      if (keys.has(key)) continue;
+      keys.add(key);
+      result.push(head + path);
+    }
+  }
+  return result;
+}
+
 // Builds full tag name for a new code, following library's spacing convention
 export function makeCode(rawName, allExistingCodes, prefix = "cod:") {
   let name = (rawName || "").trim();
@@ -82,12 +109,10 @@ export function makeCode(rawName, allExistingCodes, prefix = "cod:") {
   if (!name) return null;
 
   const key = name.toLowerCase();
-  const existing = allExistingCodes.find((c) => codeKey(c, prefix) === key);
+  const existing = withParentCodes(allExistingCodes, prefix).find((c) => codeKey(c, prefix) === key);
   if (existing) return existing;
 
-  const withSpace = allExistingCodes.filter((c) => c.charAt(prefix.length) === " ").length;
-  const separator = allExistingCodes.length && withSpace > allExistingCodes.length / 2 ? " " : "";
-  return prefix + separator + name;
+  return newCodeHead(allExistingCodes, prefix) + name;
 }
 
 export function getAnnotationCodes(annotation, prefix = "cod:") {

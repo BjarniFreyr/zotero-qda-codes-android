@@ -505,10 +505,10 @@ export function exportCodebookQDC({ root, getCodeMeta }) {
 
   function emit(node, depth) {
     const indent = "\t".repeat(depth);
-    const meta = node.code ? getCodeMeta(node.code) : { color: null, memo: "" };
-    let attrs = `guid="${newGUID()}" name="${escapeXML(node.name)}" isCodable="${node.code ? "true" : "false"}"`;
+    const meta = getCodeMeta(node.code || node.path);
+    let attrs = `guid="${newGUID()}" name="${escapeXML(node.name)}" isCodable="true"`;
     if (meta.color) attrs += ` color="${escapeXML(meta.color.toUpperCase())}"`;
-    if (node.code) count++;
+    count++;
     const children = [...node.children.values()];
     if (!meta.memo && !children.length) {
       lines.push(`${indent}<Code ${attrs}/>`);
@@ -548,11 +548,23 @@ export function parseCodebookJSON(text) {
   };
 
   const meta = data.meta && typeof data.meta === "object" ? data.meta : {};
+  const paths = data.codes.filter((c) => typeof c === "string").map(pathOf).filter(Boolean);
+  // A file may leave out parent codes and still have their color or memo in meta
+  const listed = new Set(paths.map((p) => p.toLowerCase()));
+  for (const path of [...paths]) {
+    const parts = path.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const parent = parts.slice(0, i).join("/");
+      const key = parent.toLowerCase();
+      const record = meta[key];
+      if (listed.has(key) || !record || record.removed || (!record.color && !record.memo)) continue;
+      listed.add(key);
+      paths.push(parent);
+    }
+  }
+
   const entries = [];
-  for (const code of data.codes) {
-    if (typeof code !== "string") continue;
-    const path = pathOf(code);
-    if (!path) continue;
+  for (const path of paths) {
     const record = meta[path.toLowerCase()];
     const live = record && typeof record === "object" && !record.removed;
     entries.push({
@@ -583,10 +595,9 @@ export function parseCodebookQDC(xmlText) {
   function walk(parentEl, prefixParts) {
     for (const el of parentEl.children) {
       if ((el.localName || el.tagName).toLowerCase() !== "code") continue;
-      const rawName = (el.getAttribute("name") || "").trim().replace(/\//g, "-");
+      const rawName = (el.getAttribute("name") || "").trim().replace(/\s*\/\s*/g, "-");
       if (!rawName) continue;
       const parts = [...prefixParts, rawName];
-      const isCodable = (el.getAttribute("isCodable") || "true").toLowerCase() !== "false";
       const color = normalizeColor(el.getAttribute("color") || "");
       let memo = "";
       for (const ch of el.children) {
@@ -595,9 +606,7 @@ export function parseCodebookQDC(xmlText) {
           break;
         }
       }
-      if (isCodable) {
-        entries.push({ path: parts.join("/"), color, memo });
-      }
+      entries.push({ path: parts.join("/"), color, memo });
       walk(el, parts);
     }
   }

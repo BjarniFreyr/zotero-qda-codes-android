@@ -4,6 +4,25 @@
 
 export const HIERARCHY_SEPARATOR = "/";
 export const MAX_RECENT = 8;
+export const MAX_PINNED = 9;
+export const IN_VIVO_MAX = 60;
+export const SYNC_NOTE_TAG = "_qda-codes-codebook";
+export const MEMO_SEPARATOR = "\n\n---\n\n";
+
+// Code colors: exact mid-tone palette from the desktop QDA Codes plugin
+export const CODE_COLORS = [
+  { value: "#e5484d", name: "Red" },
+  { value: "#f76b15", name: "Orange" },
+  { value: "#e8a317", name: "Amber" },
+  { value: "#30a46c", name: "Green" },
+  { value: "#12a594", name: "Teal" },
+  { value: "#3b82f6", name: "Blue" },
+  { value: "#6366f1", name: "Indigo" },
+  { value: "#a855f7", name: "Purple" },
+  { value: "#ec4899", name: "Pink" },
+  { value: "#64748b", name: "Slate" },
+  { value: "#9a6b4b", name: "Brown" }
+];
 
 const collator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
 
@@ -399,4 +418,154 @@ export function formatWorkHeader(work) {
   if (work.year) pieces.push(`(${work.year})`);
   const lead = pieces.join(" ");
   return lead ? `${lead} — ${work.title}` : work.title;
+}
+
+// ---------- Code colors, memos & syncable codebook note (v1.0.0 desktop compatible) ----------
+
+export function normalizeColor(color) {
+  return typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color) ? color.toLowerCase() : null;
+}
+
+export function colorName(color) {
+  const entry = CODE_COLORS.find((c) => c.value === color);
+  return entry ? entry.name : color || "";
+}
+
+export function normalizeMeta(record) {
+  if (!record || typeof record !== "object") return null;
+  const result = {
+    color: normalizeColor(record.color),
+    memo: typeof record.memo === "string" ? record.memo : "",
+    updatedAt: Number(record.updatedAt) || 0
+  };
+  if (record.removed) {
+    result.color = null;
+    result.memo = "";
+    result.removed = true;
+  }
+  return result;
+}
+
+export function serializeMeta(record) {
+  const data = {};
+  if (record.color) data.color = record.color;
+  if (record.memo) data.memo = record.memo;
+  data.updatedAt = record.updatedAt || 0;
+  if (record.removed) data.removed = true;
+  return data;
+}
+
+export function metaTime(record) {
+  return Math.max(Date.now(), ((record && record.updatedAt) || 0) + 1);
+}
+
+export function unescapeHtml(str) {
+  const named = { lt: "<", gt: ">", amp: "&", quot: '"', apos: "'", nbsp: "\u00a0" };
+  return String(str || "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (match, entity) => {
+      if (entity[0] === "#") {
+        const code =
+          entity[1] === "x" || entity[1] === "X"
+            ? parseInt(entity.slice(2), 16)
+            : parseInt(entity.slice(1), 10);
+        return Number.isFinite(code) ? String.fromCodePoint(code) : match;
+      }
+      return named[entity.toLowerCase()] ?? match;
+    });
+}
+
+// Parse JSON payload from the desktop/Android codebook sync note
+export function parseSyncNote(html) {
+  const blocks = [];
+  const marked = /<pre\b[^>]*data-qdacodes-store[^>]*>([\s\S]*?)<\/pre>/i.exec(html || "");
+  if (marked) blocks.push(marked[1]);
+  const re = /<pre\b[^>]*>([\s\S]*?)<\/pre>/gi;
+  let match;
+  while ((match = re.exec(html || ""))) {
+    blocks.push(match[1]);
+  }
+  for (const block of blocks) {
+    try {
+      const data = JSON.parse(unescapeHtml(block).trim());
+      if (data && typeof data === "object" && data.qdaCodesCodebook) {
+        if (!data.prefixes || typeof data.prefixes !== "object") data.prefixes = {};
+        return data;
+      }
+    } catch {
+      // Try next block
+    }
+  }
+  return null;
+}
+
+export function buildSyncNoteHtml(prefix, allCodesList, codeMetaMap, payload) {
+  const byKey = new Map();
+  for (const code of allCodesList) {
+    const key = codeKey(code, prefix);
+    if (!byKey.has(key)) byKey.set(key, code);
+  }
+  const codes = [...byKey.values()].sort((a, b) =>
+    collator.compare(codePathLabel(a, prefix), codePathLabel(b, prefix))
+  );
+  const rows = codes.map((code) => {
+    const meta = codeMetaMap.get(codeKey(code, prefix)) || {};
+    const color = meta.color ? ` <em>(${escapeHtml(colorName(meta.color))})</em>` : "";
+    const memo = meta.memo ? "<br/>" + escapeHtml(meta.memo).replace(/\n/g, "<br/>") : "";
+    return `<li><strong>${escapeHtml(codePathLabel(code, prefix))}</strong>${color}${memo}</li>`;
+  });
+  return (
+    "<h1>QDA Codes — Codebook (do not delete)</h1>\n" +
+    "<p>This note is kept up to date by the QDA Codes plugin. It stores the codebook (including codes " +
+    "no annotation uses yet), code colors and code memos, so they sync to your other computers and " +
+    "group members. Edit codes in the Codes panel: changes made here are overwritten.</p>\n" +
+    `<h2>Codes with the prefix “${escapeHtml(prefix)}” (${codes.length})</h2>\n` +
+    (rows.length ? `<ul>\n${rows.join("\n")}\n</ul>\n` : "<p><em>No codes yet.</em></p>\n") +
+    "<p>Data used by the plugin:</p>\n" +
+    `<pre data-qdacodes-store="1">${escapeHtml(JSON.stringify(payload))}</pre>`
+  );
+}
+
+// ---------- In-vivo coding ----------
+
+export function inVivoCandidate(annotationText) {
+  const cleaned = String(annotationText || "").replace(/\s+/g, " ").trim();
+  if (!cleaned || cleaned.length > IN_VIVO_MAX) return null;
+  return cleaned.replace(/\//g, "-");
+}
+
+// ---------- Segment sorting ----------
+
+export function sortSegments(segments, mode, workMap) {
+  const list = [...segments];
+  if (mode === "newest") {
+    return list.sort((a, b) =>
+      (b.data.dateAdded || "").localeCompare(a.data.dateAdded || "")
+    );
+  }
+  if (mode === "oldest") {
+    return list.sort((a, b) =>
+      (a.data.dateAdded || "").localeCompare(b.data.dateAdded || "")
+    );
+  }
+  if (mode === "color") {
+    return list.sort((a, b) => {
+      const ca = (a.data.annotationColor || "").toLowerCase();
+      const cb = (b.data.annotationColor || "").toLowerCase();
+      if (ca !== cb) return ca.localeCompare(cb);
+      const wa = formatWorkHeader(workMap.get(a.key) || { title: "" });
+      const wb = formatWorkHeader(workMap.get(b.key) || { title: "" });
+      const wcmp = collator.compare(wa, wb);
+      if (wcmp !== 0) return wcmp;
+      return (a.data.annotationSortIndex || "").localeCompare(b.data.annotationSortIndex || "");
+    });
+  }
+  return list.sort((a, b) => {
+    const wa = formatWorkHeader(workMap.get(a.key) || { title: "" });
+    const wb = formatWorkHeader(workMap.get(b.key) || { title: "" });
+    const wcmp = collator.compare(wa, wb);
+    if (wcmp !== 0) return wcmp;
+    return (a.data.annotationSortIndex || "").localeCompare(b.data.annotationSortIndex || "");
+  });
 }

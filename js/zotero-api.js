@@ -163,6 +163,20 @@ export class ZoteroApiClient {
     }
   }
 
+  async fetchSyncNotes(libraryKey) {
+    try {
+      const { items } = await this.fetchAllPages(
+        `/${libraryKey}/items?itemType=note&tag=${encodeURIComponent("_qda-codes-codebook")}`
+      );
+      return items
+        .filter((n) => n && !n.data?.deleted)
+        .sort((a, b) => (a.data?.dateAdded || "").localeCompare(b.data?.dateAdded || ""));
+    } catch (e) {
+      console.warn("Failed to fetch codebook sync note:", e);
+      return null;
+    }
+  }
+
   async syncLibrary(libraryKey, existingCache = null, onStatus = null, prefix = "cod:") {
     const since = existingCache?.lastVersion || 0;
     const isIncremental = since > 0;
@@ -179,7 +193,7 @@ export class ZoteroApiClient {
       : `/${libraryKey}/items?itemType=annotation`;
 
     // Run independent API calls in parallel to cut round-trip latency
-    const [colRes, annRes, deletedRes, parentsRes, libraryTags] = await Promise.all([
+    const [colRes, annRes, deletedRes, parentsRes, libraryTags, syncNotes] = await Promise.all([
       this.fetchAllPages(colQuery),
       this.fetchAllPages(annQuery, (loaded, total) => {
         if (onStatus && total) onStatus(`Downloading annotations (${loaded}/${total})...`);
@@ -194,7 +208,8 @@ export class ZoteroApiClient {
             () => ({ items: [], lastVersion: 0 })
           )
         : Promise.resolve({ items: [], lastVersion: 0 }),
-      this.fetchLibraryTags(libraryKey, prefix, existingCache?.libraryTags || [])
+      this.fetchLibraryTags(libraryKey, prefix, existingCache?.libraryTags || []),
+      this.fetchSyncNotes(libraryKey)
     ]);
 
     // 1. Collections
@@ -282,7 +297,8 @@ export class ZoteroApiClient {
         annotations: [...annotationsMap.values()],
         attachments: [...attachmentsMap.values()],
         works: [...worksMap.values()],
-        libraryTags
+        libraryTags,
+        syncNotes: syncNotes !== null ? syncNotes : existingCache?.syncNotes || []
       },
       changedAnnotationCount
     };
@@ -362,9 +378,77 @@ export class ZoteroApiClient {
 
     const created = data?.successful ? Object.values(data.successful)[0] : null;
     if (!created) {
-      const errMsg = data?.failed ? JSON.stringify(data.failed) : "Falha ao criar nota.";
+      const errMsg = data?.failed ? JSON.stringify(data.failed) : "Failed to create note.";
       throw new ZoteroApiError(errMsg, 400, data);
     }
     return created;
+  }
+
+  // Batch update annotationComment via POST (PATCH semantics, max 50 items per request)
+  async updateAnnotationComments(libraryKey, updates) {
+    const updatedItems = new Map();
+    const failed = [];
+    let lastVersion = 0;
+
+    for (let i = 0; i < updates.length; i += 50) {
+      const batch = updates.slice(i, i + 50);
+      const payload = batch.map((u) => ({
+        key: u.key,
+        version: u.version,
+        annotationComment: u.comment
+      }));
+
+      const { data, headers } = await this.request(`/${libraryKey}/items`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+
+      const ver = Number(headers.get("Last-Modified-Version") || 0);
+      if (ver > lastVersion) lastVersion = ver;
+
+      if (data?.successful) {
+        for (const item of Object.values(data.successful)) {
+          updatedItems.set(item.key, item);
+        }
+      }
+      if (data?.unchanged) {
+        for (const [idx, key] of Object.entries(data.unchanged)) {
+          const orig = batch[Number(idx)];
+          if (orig) updatedItems.set(key, null);
+        }
+      }
+      if (data?.failed) {
+        for (const [idx, err] of Object.entries(data.failed)) {
+          failed.push({ item: batch[Number(idx)], error: err });
+        }
+      }
+    }
+
+    return { updatedItems, failed, lastVersion };
+  }
+
+  // Save or create the _qda-codes-codebook sync note (compatible with desktop plugin v1.0.0)
+  async saveSyncNote(libraryKey, existingNote, html) {
+    if (existingNote?.key) {
+      const payload = [
+        {
+          key: existingNote.key,
+          version: existingNote.version,
+          note: html
+        }
+      ];
+      const { data } = await this.request(`/${libraryKey}/items`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const saved = data?.successful ? Object.values(data.successful)[0] : null;
+      if (saved) return saved;
+      if (data?.unchanged && Object.keys(data.unchanged).length) return existingNote;
+      const err = data?.failed ? Object.values(data.failed)[0] : null;
+      throw new ZoteroApiError(err?.message || "Failed to update codebook note.", err?.code || 400, data);
+    }
+    return this.createNote(libraryKey, html, [], ["_qda-codes-codebook"]);
   }
 }

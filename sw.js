@@ -1,4 +1,4 @@
-const CACHE_NAME = "qda-codes-android-v6";
+const CACHE_NAME = "qda-codes-android-v7";
 const APP_SHELL = [
   "./",
   "./index.html",

@@ -168,10 +168,30 @@
           <input id="segment-search" type="search" class="text-input" data-i18n-placeholder="searchSegmentsPlaceholder" placeholder='Search text, "exact phrase", -exclude, a OR b…' />
         </div>
         <div class="toolbar-row compact">
+          <select id="seg-sort" class="select-input select-sm" aria-label="Sort">
+            <option value="docPage" data-i18n="sortDocPage">Sort: Document &amp; page</option>
+            <option value="newest" data-i18n="sortNewest">Sort: Newest first</option>
+            <option value="oldest" data-i18n="sortOldest">Sort: Oldest first</option>
+            <option value="color" data-i18n="sortColor">Sort: Highlight color</option>
+          </select>
+          <select id="seg-type-filter" class="select-input select-sm" aria-label="Type">
+            <option value="" data-i18n="typeAll">All types</option>
+            <option value="highlight" data-i18n="typeHighlight">Highlight</option>
+            <option value="underline" data-i18n="typeUnderline">Underline</option>
+            <option value="note" data-i18n="typeNote">Note</option>
+            <option value="image" data-i18n="typeImage">Image</option>
+          </select>
+          <div id="seg-bool-switch" class="seg-bool-switch hidden">
+            <button id="btn-seg-or" class="seg-bool-btn active" data-i18n="boolOr">Any (OR)</button>
+            <button id="btn-seg-and" class="seg-bool-btn" data-i18n="boolAnd">All (AND)</button>
+          </div>
+        </div>
+        <div class="toolbar-row compact">
           <label class="toggle-inline">
             <input id="chk-include-subcodes" type="checkbox" checked />
             <span data-i18n="includeSubcodes">Include subcodes</span>
           </label>
+          <div id="seg-color-dots" class="hl-color-dots hidden"></div>
           <span id="segments-count" class="count-pill">0 segments</span>
           <div class="inline-actions">
             <button id="btn-seg-copy-all" class="btn btn-ghost btn-xs" data-i18n="copyBtn">Copy</button>
@@ -179,6 +199,7 @@
           </div>
         </div>
         <div id="segments-context-chips" class="chip-row compact"></div>
+        <div id="seg-code-memo" class="seg-memo-bar hidden"></div>
       </div>
       <div id="segments-list" class="card-list"></div>
     </section>
@@ -268,6 +289,14 @@
         </div>
 
         <div class="form-group">
+          <label class="toggle-inline">
+            <input id="set-sync-codebook-note" type="checkbox" checked />
+            <span class="field-label" data-i18n="syncCodebookNoteLabel">Sync codebook note (unused codes, colors &amp; memos)</span>
+          </label>
+          <p class="field-hint" data-i18n="syncCodebookNoteHint">Keeps the same “QDA Codes — Codebook” note synced with the desktop plugin.</p>
+        </div>
+
+        <div class="form-group">
           <label class="field-label" for="set-theme" data-i18n="themeLabel">Theme</label>
           <select id="set-theme" class="select-input">
             <option value="auto" data-i18n="themeAuto">Auto (system)</option>
@@ -306,6 +335,41 @@
       <div class="modal-actions">
         <button id="btn-prompt-cancel" class="btn btn-ghost" data-i18n="cancelBtn">Cancel</button>
         <button id="btn-prompt-ok" class="btn btn-primary" data-i18n="confirmBtn">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Code Actions Bottom Sheet -->
+  <div id="code-actions-backdrop" class="sheet-backdrop hidden">
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="code-actions-title">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h3 id="code-actions-title">Code</h3>
+        <button id="btn-code-actions-close" class="icon-btn small" aria-label="Close">✕</button>
+      </div>
+      <div id="code-actions-list" class="action-sheet-list"></div>
+    </div>
+  </div>
+
+  <!-- Code Color & Memo Modal -->
+  <div id="code-meta-backdrop" class="modal-backdrop hidden">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="code-meta-title">
+      <h3 id="code-meta-title">Code memo &amp; color</h3>
+      <div class="form-group">
+        <span class="field-label" data-i18n="codeColorLabel">Color</span>
+        <div id="meta-color-swatches" class="color-swatches"></div>
+        <label id="meta-apply-subcodes-wrap" class="toggle-inline hidden">
+          <input id="meta-apply-subcodes" type="checkbox" />
+          <span data-i18n="applyColorSubcodes">Apply color to subcodes</span>
+        </label>
+      </div>
+      <div class="form-group">
+        <label class="field-label" for="meta-memo-input" data-i18n="codeMemoLabel">Memo / definition</label>
+        <textarea id="meta-memo-input" class="textarea-input" rows="5" data-i18n-placeholder="codeMemoPlaceholder" placeholder="Definition, inclusion/exclusion criteria, analytical notes…"></textarea>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-code-meta-cancel" class="btn btn-ghost" data-i18n="cancelBtn">Cancel</button>
+        <button id="btn-code-meta-save" class="btn btn-primary" data-i18n="saveBtn">Save</button>
       </div>
     </div>
   </div>

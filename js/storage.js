@@ -8,6 +8,8 @@ const STORE_OUTBOX = "outbox";
 const SETTINGS_KEY = "qda_codes_settings_v1";
 const CODEBOOK_KEY = "qda_codes_codebook_v1";
 const RECENT_KEY = "qda_codes_recent_v1";
+const PINNED_KEY = "qda_codes_pinned_v1";
+const CODE_META_KEY = "qda_codes_meta_v1";
 
 let dbPromise = null;
 
@@ -39,16 +41,22 @@ export function emptyOutbox(libraryKey) {
     libraryKey,
     // { [annKey]: { add: string[], remove: string[] } }
     tagOps: {},
+    // { [annKey]: string }
+    commentOps: {},
     // [{ id, title, html, collections, tags, createdAt }]
-    notes: []
+    notes: [],
+    // true when codebook/colors/memos need to be written to _qda-codes-codebook note
+    syncCodebookDirty: false
   };
 }
 
 export function countOutboxItems(outbox) {
   if (!outbox) return 0;
   const tagCount = Object.keys(outbox.tagOps || {}).length;
+  const commentCount = Object.keys(outbox.commentOps || {}).length;
   const noteCount = (outbox.notes || []).length;
-  return tagCount + noteCount;
+  const cbDirty = outbox.syncCodebookDirty ? 1 : 0;
+  return tagCount + commentCount + noteCount + cbDirty;
 }
 
 export const Storage = {
@@ -66,6 +74,7 @@ export const Storage = {
         theme: "auto",
         language: "en",
         autoSyncSeconds: 20, // 0 = off, else interval in seconds
+        syncCodebookNote: true,
         demoMode: false,
         ...parsed
       };
@@ -80,6 +89,7 @@ export const Storage = {
         theme: "auto",
         language: "en",
         autoSyncSeconds: 20,
+        syncCodebookNote: true,
         demoMode: false
       };
     }
@@ -142,6 +152,41 @@ export const Storage = {
     const others = (data[libraryKey] || []).filter((c) => !isCodeFn(c));
     data[libraryKey] = [...recentList, ...others];
     this._writeMap(RECENT_KEY, data);
+  },
+
+  getPinned(libraryKey, isCodeFn) {
+    const data = this._readMap(PINNED_KEY);
+    return (data[libraryKey] || []).filter(isCodeFn);
+  },
+
+  savePinned(libraryKey, pinnedList, isCodeFn) {
+    const data = this._readMap(PINNED_KEY);
+    const others = (data[libraryKey] || []).filter((c) => !isCodeFn(c));
+    data[libraryKey] = [...pinnedList, ...others];
+    this._writeMap(PINNED_KEY, data);
+  },
+
+  getCodeMeta(libraryKey, prefix = "cod:") {
+    const data = this._readMap(CODE_META_KEY);
+    const pKey = String(prefix || "cod:").toLowerCase();
+    const raw = data[pKey]?.[libraryKey] || {};
+    const map = new Map();
+    for (const [k, v] of Object.entries(raw)) {
+      if (v && typeof v === "object") map.set(k, v);
+    }
+    return map;
+  },
+
+  saveCodeMeta(libraryKey, prefix, metaMap) {
+    const data = this._readMap(CODE_META_KEY);
+    const pKey = String(prefix || "cod:").toLowerCase();
+    if (!data[pKey] || typeof data[pKey] !== "object") data[pKey] = {};
+    const obj = {};
+    for (const [k, v] of metaMap.entries()) {
+      obj[k] = v;
+    }
+    data[pKey][libraryKey] = obj;
+    this._writeMap(CODE_META_KEY, data);
   },
 
   async loadLibraryCache(libraryKey) {

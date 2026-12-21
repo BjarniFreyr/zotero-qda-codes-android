@@ -1,5 +1,5 @@
 // QDA Codes Android — Main Application Controller
-// v5: English default + Portuguese i18n, library /tags?q=prefix, offline outbox, silent auto-sync (304), instant picker
+// v7: Syncable codebook note (colors & memos), inline comments, pinned & in-vivo coding, boolean queries (OR/AND/NOT), sorting & filters, full CRUD
 
 import { Storage, emptyOutbox, countOutboxItems } from "./storage.js";
 import { ZoteroApiClient } from "./zotero-api.js";
@@ -7,6 +7,9 @@ import { createDemoLibrary } from "./demo-data.js";
 import { t, setLanguage, getLanguage, applyDomTranslations } from "./i18n.js";
 import {
   MAX_RECENT,
+  MAX_PINNED,
+  CODE_COLORS,
+  MEMO_SEPARATOR,
   normalizeText,
   isCode,
   codeLabel,
@@ -27,7 +30,15 @@ import {
   formatSegmentsAsText,
   buildNoteHtml,
   groupSegmentsByWork,
-  formatWorkHeader
+  formatWorkHeader,
+  normalizeColor,
+  normalizeMeta,
+  serializeMeta,
+  metaTime,
+  parseSyncNote,
+  buildSyncNoteHtml,
+  inVivoCandidate,
+  sortSegments
 } from "./qda-core.js";
 
 const $ = (id) => document.getElementById(id);
@@ -41,6 +52,8 @@ const state = {
   outbox: emptyOutbox(""),
   codebook: new Set(),
   recent: [],
+  pinned: [],
+  codeMeta: new Map(),
 
   // Derived indexes
   annByKey: new Map(),
@@ -58,6 +71,11 @@ const state = {
   scopeCollectionKey: "",
   activeDocKeys: new Set(),
   selectedCodePaths: new Set(),
+  excludedCodePaths: new Set(),
+  codeQueryMode: "or",
+  segmentSort: "docPage",
+  segmentTypeFilter: "",
+  segmentColorFilter: "",
   expandedPaths: new Set(),
   hideEmptyCodes: false,
   includeSubcodes: true,
@@ -173,6 +191,113 @@ function pushRecent(code) {
   }
 }
 
+function metaKeyOf(codeOrPath) {
+  const s = String(codeOrPath || "");
+  if (isCurrentCode(s)) return codeKey(s, prefix());
+  return s.split("/").map((p) => p.trim()).filter(Boolean).join("/").toLowerCase();
+}
+
+function getCodeMeta(codeOrPath) {
+  const rec = state.codeMeta.get(metaKeyOf(codeOrPath));
+  if (!rec || rec.removed) return { color: null, memo: "", updatedAt: rec?.updatedAt || 0 };
+  return rec;
+}
+
+function getCodeColor(codeOrPath) {
+  return getCodeMeta(codeOrPath).color || null;
+}
+
+function makeColorDot(color) {
+  if (!color) return null;
+  const dot = document.createElement("span");
+  dot.className = "code-dot";
+  dot.style.backgroundColor = color;
+  return dot;
+}
+
+function saveCodeMetaState() {
+  if (!state.cache?.libraryKey) return;
+  Storage.saveCodeMeta(state.cache.libraryKey, prefix(), state.codeMeta);
+}
+
+function markCodebookDirty() {
+  if (state.settings.demoMode || !isEditable() || state.settings.syncCodebookNote === false) return;
+  state.outbox.syncCodebookDirty = true;
+  Storage.saveOutbox(state.outbox);
+  renderStatusPill();
+  scheduleFlush(false);
+}
+
+function mergeSyncNotesIntoState(syncNotes) {
+  if (!Array.isArray(syncNotes) || !syncNotes.length || !state.cache?.libraryKey) return false;
+  if (state.settings.syncCodebookNote === false) return false;
+  const pKey = prefix().toLowerCase();
+  let metaChanged = false;
+  let bookChanged = false;
+
+  for (const note of syncNotes) {
+    const html = note?.data?.note || "";
+    const parsed = parseSyncNote(html);
+    const section = parsed?.prefixes?.[pKey];
+    if (!section) continue;
+
+    for (const [k, v] of Object.entries(section.meta || {})) {
+      const rec = normalizeMeta(v);
+      if (!rec || !k) continue;
+      const cur = state.codeMeta.get(k);
+      if (!cur || rec.updatedAt > (cur.updatedAt || 0)) {
+        state.codeMeta.set(k, rec);
+        metaChanged = true;
+      }
+    }
+
+    const used = usedCodesSet();
+    const isRemoved = (c) => Boolean(state.codeMeta.get(codeKey(c, prefix()))?.removed);
+    for (const code of Array.isArray(section.codes) ? section.codes : []) {
+      if (typeof code !== "string" || !isCurrentCode(code) || state.codebook.has(code) || isRemoved(code)) continue;
+      state.codebook.add(code);
+      bookChanged = true;
+    }
+    for (const code of [...state.codebook]) {
+      if (!used.has(code) && isRemoved(code)) {
+        state.codebook.delete(code);
+        bookChanged = true;
+      }
+    }
+  }
+
+  if (metaChanged) saveCodeMetaState();
+  if (bookChanged) Storage.saveCodebook(state.cache.libraryKey, state.codebook, isCurrentCode);
+  return metaChanged || bookChanged;
+}
+
+function buildLocalSyncSection() {
+  const meta = {};
+  const entries = [...state.codeMeta.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  for (const [k, rec] of entries) {
+    meta[k] = serializeMeta(rec);
+  }
+  return { codes: [...new Set(allCodes())].sort(), meta };
+}
+
+function togglePinCode(code) {
+  const idx = state.pinned.findIndex((c) => codeKey(c, prefix()) === codeKey(code, prefix()));
+  if (idx !== -1) {
+    state.pinned.splice(idx, 1);
+    Storage.savePinned(state.cache.libraryKey, state.pinned, isCurrentCode);
+    showToast(t("unpinnedToast", { path: codePathLabel(code, prefix()) }));
+  } else {
+    if (state.pinned.length >= MAX_PINNED) {
+      showToast(t("maxPinnedToast"));
+      return;
+    }
+    state.pinned.push(code);
+    Storage.savePinned(state.cache.libraryKey, state.pinned, isCurrentCode);
+    showToast(t("pinnedToast", { path: codePathLabel(code, prefix()), slot: state.pinned.length }));
+  }
+  renderCodeTree();
+}
+
 function markAllTabsDirty() {
   state.dirtyTabs.add("tab-inbox");
   state.dirtyTabs.add("tab-codes");
@@ -224,13 +349,43 @@ function recordTagDelta(annKey, tagName, isAdd) {
 
 function reapplyOutboxToCache(record) {
   const ops = state.outbox?.tagOps || {};
-  if (!Object.keys(ops).length) return;
+  const commentOps = state.outbox?.commentOps || {};
+  const hasTagOps = Object.keys(ops).length > 0;
+  const hasCommentOps = Object.keys(commentOps).length > 0;
+  if (!hasTagOps && !hasCommentOps) return;
   for (const ann of record.annotations || []) {
     const delta = ops[ann.key];
     if (delta) {
       ann.data.tags = applyDeltaToTags(ann.data.tags, delta);
     }
+    if (Object.prototype.hasOwnProperty.call(commentOps, ann.key)) {
+      ann.data.annotationComment = commentOps[ann.key];
+    }
   }
+}
+
+function saveAnnotationComment(annKey, newComment) {
+  if (!isEditable()) {
+    showToast(t("readOnlyLibrary"), 3500);
+    return;
+  }
+  const ann = state.annByKey.get(annKey);
+  if (!ann) return;
+  const cleaned = String(newComment || "").trim();
+  if ((ann.data.annotationComment || "").trim() === cleaned) return;
+
+  ann.data.annotationComment = cleaned;
+  if (!state.settings.demoMode) {
+    if (!state.outbox.commentOps) state.outbox.commentOps = {};
+    state.outbox.commentOps[annKey] = cleaned;
+    Storage.saveOutbox(state.outbox);
+  }
+  Storage.saveLibraryCache(state.cache);
+  renderStatusPill();
+  scheduleFlush(false);
+  markAllTabsDirty();
+  renderActiveTab();
+  showToast(state.online || state.settings.demoMode ? t("commentSaved") : t("commentSavedOffline"), 1800);
 }
 
 function scheduleFlush(immediate = false) {
@@ -329,6 +484,66 @@ async function flushOutbox({ silent = false } = {}) {
       }
     }
 
+    // Flush inline annotation comments
+    const commentKeys = Object.keys(state.outbox.commentOps || {});
+    if (commentKeys.length > 0) {
+      const updates = [];
+      for (const annKey of commentKeys) {
+        const ann = state.annByKey.get(annKey);
+        if (!ann) {
+          delete state.outbox.commentOps[annKey];
+          continue;
+        }
+        updates.push({
+          key: ann.key,
+          version: ann.version,
+          comment: state.outbox.commentOps[annKey]
+        });
+      }
+
+      if (updates.length > 0) {
+        const { updatedItems, failed, lastVersion } = await client.updateAnnotationComments(libKey, updates);
+        for (const [key, serverItem] of updatedItems) {
+          if (serverItem) {
+            const idx = state.cache.annotations.findIndex((a) => a.key === key);
+            if (idx !== -1) state.cache.annotations[idx] = serverItem;
+            state.annByKey.set(key, serverItem);
+          }
+          delete state.outbox.commentOps[key];
+          flushed++;
+        }
+
+        const conflictKeys = failed
+          .filter((f) => f.error?.code === 412 || String(f.error?.message || "").includes("changed"))
+          .map((f) => f.item.key);
+        if (conflictKeys.length > 0) {
+          const latestItems = await client.fetchItemsByKeys(libKey, conflictKeys);
+          const retryUpdates = latestItems
+            .filter((fresh) => Object.prototype.hasOwnProperty.call(state.outbox.commentOps, fresh.key))
+            .map((fresh) => ({
+              key: fresh.key,
+              version: fresh.version,
+              comment: state.outbox.commentOps[fresh.key]
+            }));
+          if (retryUpdates.length > 0) {
+            const retryRes = await client.updateAnnotationComments(libKey, retryUpdates);
+            for (const [key, serverItem] of retryRes.updatedItems) {
+              if (serverItem) {
+                const idx = state.cache.annotations.findIndex((a) => a.key === key);
+                if (idx !== -1) state.cache.annotations[idx] = serverItem;
+                state.annByKey.set(key, serverItem);
+              }
+              delete state.outbox.commentOps[key];
+              flushed++;
+            }
+          }
+        }
+        if (lastVersion > (state.cache.lastVersion || 0)) {
+          state.cache.lastVersion = lastVersion;
+        }
+      }
+    }
+
     if ((state.outbox.notes || []).length > 0) {
       const remainingNotes = [];
       for (const n of state.outbox.notes) {
@@ -342,11 +557,41 @@ async function flushOutbox({ silent = false } = {}) {
       state.outbox.notes = remainingNotes;
     }
 
+    // Flush syncable codebook note (_qda-codes-codebook)
+    if (state.outbox.syncCodebookDirty && state.settings.syncCodebookNote !== false && isEditable()) {
+      try {
+        const freshNotes = await client.fetchSyncNotes(libKey);
+        if (freshNotes && freshNotes.length) {
+          state.cache.syncNotes = freshNotes;
+          mergeSyncNotesIntoState(freshNotes);
+        }
+        const existingNote = (state.cache.syncNotes || [])[0] || null;
+        const stored = existingNote ? parseSyncNote(existingNote.data?.note || "") : null;
+        const section = buildLocalSyncSection();
+        if (existingNote || section.codes.length || Object.keys(section.meta).length) {
+          const payload = {
+            qdaCodesCodebook: 1,
+            prefixes: { ...(stored?.prefixes || {}), [prefix().toLowerCase()]: section }
+          };
+          const html = buildSyncNoteHtml(prefix(), allCodes(), state.codeMeta, payload);
+          const savedNote = await client.saveSyncNote(libKey, existingNote, html);
+          if (savedNote) {
+            state.cache.syncNotes = [savedNote];
+          }
+        }
+        state.outbox.syncCodebookDirty = false;
+        flushed++;
+      } catch (e) {
+        console.warn("Codebook sync note save deferred:", e);
+      }
+    }
+
     await Storage.saveOutbox(state.outbox);
     await Storage.saveLibraryCache(state.cache);
 
     document.querySelectorAll(".ann-card.pending-sync").forEach((el) => {
-      if (!state.outbox.tagOps[el.dataset.annKey]) {
+      const k = el.dataset.annKey;
+      if (!state.outbox.tagOps?.[k] && !Object.prototype.hasOwnProperty.call(state.outbox.commentOps || {}, k)) {
         el.classList.remove("pending-sync");
       }
     });
@@ -489,7 +734,8 @@ async function performSync({ full = false, silent = false } = {}) {
 
   const client = new ZoteroApiClient(state.settings.apiKey);
 
-  const needsTagsFetch = !Array.isArray(state.cache?.libraryTags);
+  const needsTagsFetch =
+    !Array.isArray(state.cache?.libraryTags) || !Array.isArray(state.cache?.syncNotes);
   if (silent && !full && !needsTagsFetch && state.cache?.lastVersion > 0) {
     try {
       const changed = await client.hasLibraryChanged(
@@ -516,6 +762,7 @@ async function performSync({ full = false, silent = false } = {}) {
 
     reapplyOutboxToCache(record);
     state.cache = record;
+    mergeSyncNotesIntoState(record.syncNotes);
     await Storage.saveLibraryCache(record);
     rebuildIndexes();
     renderActiveTab();
@@ -619,15 +866,22 @@ async function loadActiveLibraryAndShow(shouldSync) {
   const libKey = state.settings.activeLibraryKey;
   state.cache = await Storage.loadLibraryCache(libKey);
   state.outbox = await Storage.loadOutbox(libKey);
+  if (!state.outbox.commentOps) state.outbox.commentOps = {};
   if (state.cache) reapplyOutboxToCache(state.cache);
 
   state.codebook = Storage.getCodebook(libKey, isCurrentCode);
   state.recent = Storage.getRecent(libKey, isCurrentCode);
+  state.pinned = Storage.getPinned(libKey, isCurrentCode);
+  state.codeMeta = Storage.getCodeMeta(libKey, prefix());
+  if (state.cache?.syncNotes) mergeSyncNotesIntoState(state.cache.syncNotes);
+
   state.activeDocKeys.clear();
   state.selectedCodePaths.clear();
+  state.excludedCodePaths.clear();
   state.selectedAnnKeys.clear();
   state.scopeCollectionKey = "";
   state.inboxDocKey = "";
+  state.segmentColorFilter = "";
   state.inboxLimit = PAGE_SIZE;
   state.segmentsLimit = PAGE_SIZE;
 
@@ -644,7 +898,11 @@ async function loadActiveLibraryAndShow(shouldSync) {
 
   if (shouldSync && !state.settings.demoMode) {
     await performSync({ full: false, silent: false });
-  } else if (!state.settings.demoMode && state.online && !Array.isArray(state.cache?.libraryTags)) {
+  } else if (
+    !state.settings.demoMode &&
+    state.online &&
+    (!Array.isArray(state.cache?.libraryTags) || !Array.isArray(state.cache?.syncNotes))
+  ) {
     performSync({ full: false, silent: true });
   } else if (countOutboxItems(state.outbox) > 0 && state.online) {
     flushOutbox({ silent: true });
@@ -723,7 +981,7 @@ function updatePickerVisualState(codeTag) {
   });
 }
 
-async function renameCodeBranch(oldPath, newRawPath) {
+async function renameCodeBranch(oldPath, newRawPath, { skipMergeConfirm = false } = {}) {
   if (!isEditable()) {
     showToast(t("readOnlyLibrary"));
     return;
@@ -733,7 +991,7 @@ async function renameCodeBranch(oldPath, newRawPath) {
     showToast(t("noChangesNeeded"));
     return;
   }
-  if (plan.merges.length > 0) {
+  if (!skipMergeConfirm && plan.merges.length > 0) {
     const list = plan.merges.map(([, to]) => codePathLabel(to, prefix())).join(", ");
     if (!confirm(t("mergeConfirm", { list }))) return;
   }
@@ -772,9 +1030,38 @@ async function renameCodeBranch(oldPath, newRawPath) {
   Storage.saveCodebook(state.cache.libraryKey, state.codebook, isCurrentCode);
   state.recent = [...new Set(state.recent.map((c) => renameMap.get(c) || c))];
   Storage.saveRecent(state.cache.libraryKey, state.recent, isCurrentCode);
+  state.pinned = [...new Set(state.pinned.map((c) => renameMap.get(c) || c))].slice(0, MAX_PINNED);
+  Storage.savePinned(state.cache.libraryKey, state.pinned, isCurrentCode);
+
+  // Migrate code metadata (colors & memos), merging memos with MEMO_SEPARATOR when merging
+  for (const [oldCode, newCode] of plan.renames) {
+    const oldKey = codeKey(oldCode, prefix());
+    const newKey = codeKey(newCode, prefix());
+    if (oldKey === newKey) continue;
+    const oldRec = state.codeMeta.get(oldKey);
+    if (oldRec && !oldRec.removed) {
+      const dstRec = state.codeMeta.get(newKey);
+      const hasDst = dstRec && !dstRec.removed;
+      const mergedMemo =
+        hasDst && dstRec.memo && oldRec.memo && dstRec.memo !== oldRec.memo
+          ? `${dstRec.memo}${MEMO_SEPARATOR}${oldRec.memo}`
+          : (hasDst && dstRec.memo) || oldRec.memo || "";
+      const mergedColor = (hasDst && dstRec.color) || oldRec.color || null;
+      state.codeMeta.set(newKey, {
+        color: mergedColor,
+        memo: mergedMemo,
+        updatedAt: metaTime(hasDst ? dstRec : oldRec)
+      });
+      state.codeMeta.set(oldKey, { color: null, memo: "", removed: true, updatedAt: metaTime(oldRec) });
+    }
+  }
+  saveCodeMetaState();
 
   await Storage.saveLibraryCache(state.cache);
-  if (!state.settings.demoMode) await Storage.saveOutbox(state.outbox);
+  if (!state.settings.demoMode) {
+    markCodebookDirty();
+    await Storage.saveOutbox(state.outbox);
+  }
 
   rebuildIndexes();
   renderActiveTab();
@@ -786,6 +1073,109 @@ async function renameCodeBranch(oldPath, newRawPath) {
       ? t("renamedOnline", { path: prettyPath, n: touched })
       : t("renamedOffline", { n: touched })
   );
+
+  if (!state.settings.demoMode && state.online) {
+    flushOutbox({ silent: true });
+  }
+}
+
+async function mergeCodeBranch(oldPath, targetRawPath) {
+  if (!isEditable()) {
+    showToast(t("readOnlyLibrary"));
+    return;
+  }
+  const cleanTarget = String(targetRawPath || "")
+    .trim()
+    .replace(new RegExp(`^${prefix().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "i"), "")
+    .split("/")
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .join("/");
+  if (!cleanTarget) return;
+
+  const srcLower = oldPath.toLowerCase();
+  const dstLower = cleanTarget.toLowerCase();
+  if (dstLower === srcLower || dstLower.startsWith(srcLower + "/")) {
+    showToast(t("mergeSameCode"), 3200);
+    return;
+  }
+
+  const codes = allCodes();
+  const targetExists = codes.some((c) => codeKey(c, prefix()) === dstLower);
+  if (!targetExists) {
+    showToast(t("mergeTargetNotFound", { path: cleanTarget.replace(/\//g, " › ") }), 3200);
+    return;
+  }
+
+  const plan = planRename(oldPath, cleanTarget, codes, prefix());
+  if (!plan) return;
+  const oldSet = new Set(plan.renames.map(([o]) => o));
+  const affectedCount = (state.cache?.annotations || []).filter((a) =>
+    getAnnotationCodes(a, prefix()).some((c) => oldSet.has(c))
+  ).length;
+
+  const srcPretty = oldPath.replace(/\//g, " › ");
+  const dstPretty = cleanTarget.replace(/\//g, " › ");
+  if (!confirm(t("mergeConfirmCount", { src: srcPretty, dst: dstPretty, n: affectedCount }))) return;
+
+  await renameCodeBranch(oldPath, cleanTarget, { skipMergeConfirm: true });
+  showToast(t("mergedToast", { src: srcPretty, dst: dstPretty, n: affectedCount }));
+}
+
+async function deleteCodeBranch(node) {
+  if (!isEditable()) {
+    showToast(t("readOnlyLibrary"));
+    return;
+  }
+  const toDelete = collectDescendantCodes(node);
+  if (!toDelete.length) return;
+  const delSet = new Set(toDelete);
+  const subCount = Math.max(0, toDelete.length - (node.code ? 1 : 0));
+  const affected = (state.cache?.annotations || []).filter((a) =>
+    getAnnotationCodes(a, prefix()).some((c) => delSet.has(c))
+  );
+
+  const pretty = node.path.replace(/\//g, " › ");
+  const subPart = subCount > 0 ? t("deleteSubcodesPart", { m: subCount }) : "";
+  if (!confirm(t("deleteCodeConfirm", { path: pretty, sub: subPart, n: affected.length }))) return;
+
+  for (const ann of affected) {
+    const tags = ann.data.tags || [];
+    ann.data.tags = tags.filter((tagObj) => {
+      const name = typeof tagObj === "string" ? tagObj : tagObj.tag;
+      if (delSet.has(name)) {
+        if (!state.settings.demoMode) recordTagDelta(ann.key, name, false);
+        return false;
+      }
+      return true;
+    });
+  }
+
+  for (const c of toDelete) {
+    state.codebook.delete(c);
+    const k = codeKey(c, prefix());
+    state.codeMeta.set(k, { color: null, memo: "", removed: true, updatedAt: metaTime(state.codeMeta.get(k)) });
+    state.selectedCodePaths.delete(k);
+    state.excludedCodePaths.delete(k);
+  }
+  state.recent = state.recent.filter((c) => !delSet.has(c));
+  state.pinned = state.pinned.filter((c) => !delSet.has(c));
+
+  Storage.saveCodebook(state.cache.libraryKey, state.codebook, isCurrentCode);
+  Storage.saveRecent(state.cache.libraryKey, state.recent, isCurrentCode);
+  Storage.savePinned(state.cache.libraryKey, state.pinned, isCurrentCode);
+  saveCodeMetaState();
+
+  await Storage.saveLibraryCache(state.cache);
+  if (!state.settings.demoMode) {
+    markCodebookDirty();
+    await Storage.saveOutbox(state.outbox);
+  }
+
+  rebuildIndexes();
+  renderActiveTab();
+  renderStatusPill();
+  showToast(t("deletedCodeToast", { path: pretty, n: affected.length }));
 
   if (!state.settings.demoMode && state.online) {
     flushOutbox({ silent: true });
@@ -1061,7 +1451,9 @@ function renderInbox() {
 
 function createAnnotationCard(ann, parsedSearch = null, showWorkHeader = false) {
   const card = document.createElement("article");
-  const isPending = Boolean(state.outbox?.tagOps?.[ann.key]);
+  const isPending =
+    Boolean(state.outbox?.tagOps?.[ann.key]) ||
+    Object.prototype.hasOwnProperty.call(state.outbox?.commentOps || {}, ann.key);
   card.className =
     "ann-card" +
     (state.selectedAnnKeys.has(ann.key) ? " selected" : "") +
@@ -1120,13 +1512,69 @@ function createAnnotationCard(ann, parsedSearch = null, showWorkHeader = false) 
   }
   card.appendChild(textP);
 
+  const commentWrap = document.createElement("div");
   const comment = (ann.data?.annotationComment || "").trim();
   if (comment) {
     const comDiv = document.createElement("div");
     comDiv.className = "ann-comment";
     comDiv.innerHTML = parsedSearch ? highlightMatches(comment, parsedSearch) : escapeHtml(comment);
-    card.appendChild(comDiv);
+    commentWrap.appendChild(comDiv);
   }
+  card.appendChild(commentWrap);
+
+  const openInlineCommentEditor = () => {
+    if (!isEditable()) {
+      showToast(t("readOnlyLibrary"), 3500);
+      return;
+    }
+    if (commentWrap.querySelector(".inline-comment-editor")) return;
+    commentWrap.innerHTML = "";
+    const editor = document.createElement("div");
+    editor.className = "inline-comment-editor";
+    const ta = document.createElement("textarea");
+    ta.className = "textarea-input";
+    ta.rows = 3;
+    ta.placeholder = t("commentPlaceholder");
+    ta.value = ann.data?.annotationComment || "";
+    const row = document.createElement("div");
+    row.className = "inline-actions";
+    const saveBtn = document.createElement("button");
+    saveBtn.className = "btn btn-primary btn-xs";
+    saveBtn.textContent = t("saveBtn");
+    const cancelBtn = document.createElement("button");
+    cancelBtn.className = "btn btn-ghost btn-xs";
+    cancelBtn.textContent = t("cancelBtn");
+
+    saveBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      saveAnnotationComment(ann.key, ta.value);
+    });
+    cancelBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      commentWrap.innerHTML = "";
+      if (comment) {
+        const comDiv = document.createElement("div");
+        comDiv.className = "ann-comment";
+        comDiv.innerHTML = parsedSearch ? highlightMatches(comment, parsedSearch) : escapeHtml(comment);
+        commentWrap.appendChild(comDiv);
+      }
+    });
+    ta.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        saveAnnotationComment(ann.key, ta.value);
+      } else if (e.key === "Escape") {
+        cancelBtn.click();
+      }
+    });
+
+    row.appendChild(saveBtn);
+    row.appendChild(cancelBtn);
+    editor.appendChild(ta);
+    editor.appendChild(row);
+    commentWrap.appendChild(editor);
+    ta.focus();
+  };
 
   const footer = document.createElement("div");
   footer.className = "ann-footer";
@@ -1136,10 +1584,13 @@ function createAnnotationCard(ann, parsedSearch = null, showWorkHeader = false) 
   for (const c of codes) {
     const chip = document.createElement("button");
     chip.className = "code-chip";
-    chip.textContent = codePathLabel(c, prefix());
+    const dot = makeColorDot(getCodeColor(c));
+    if (dot) chip.appendChild(dot);
+    chip.appendChild(document.createTextNode(codePathLabel(c, prefix())));
     chip.addEventListener("click", (e) => {
       e.stopPropagation();
       state.selectedCodePaths = new Set([codeKey(c, prefix())]);
+      state.excludedCodePaths.clear();
       state.segmentsLimit = PAGE_SIZE;
       state.dirtyTabs.add("tab-codes");
       state.dirtyTabs.add("tab-segments");
@@ -1151,6 +1602,37 @@ function createAnnotationCard(ann, parsedSearch = null, showWorkHeader = false) 
 
   const actions = document.createElement("div");
   actions.className = "ann-actions";
+
+  // In-vivo quick coding for short highlights (<= 60 chars)
+  const inVivoRaw = inVivoCandidate(text);
+  if (inVivoRaw && isEditable()) {
+    const existingCodes = allCodes();
+    const candidateTag = makeCode(inVivoRaw, existingCodes, prefix());
+    if (candidateTag && !hasTag(ann, candidateTag)) {
+      const ivBtn = document.createElement("button");
+      ivBtn.className = "ann-btn invivo";
+      ivBtn.textContent = t("inVivoBtn");
+      ivBtn.title = `“${inVivoRaw}”`;
+      ivBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleCodeInstant([ann.key], candidateTag, true);
+        markCodebookDirty();
+        showToast(t("inVivoApplied", { name: inVivoRaw }), 1800);
+      });
+      actions.appendChild(ivBtn);
+    }
+  }
+
+  if (isEditable()) {
+    const comBtn = document.createElement("button");
+    comBtn.className = "ann-btn";
+    comBtn.textContent = comment ? t("editCommentBtn") : t("addCommentBtn");
+    comBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openInlineCommentEditor();
+    });
+    actions.appendChild(comBtn);
+  }
 
   if (lastCode && !hasTag(ann, lastCode)) {
     const repBtn = document.createElement("button");
@@ -1196,16 +1678,23 @@ function renderCodeTree() {
   }
 
   const activeBar = $("active-codes-bar");
-  if (state.selectedCodePaths.size > 0) {
+  const selCount = state.selectedCodePaths.size;
+  const excCount = state.excludedCodePaths.size;
+  if (selCount > 0 || excCount > 0) {
     activeBar.classList.remove("hidden");
-    $("active-codes-summary").textContent =
-      state.selectedCodePaths.size === 1
-        ? t("oneCodeSelected")
-        : t("manyCodesSelected", { n: state.selectedCodePaths.size });
+    const parts = [];
+    if (selCount > 0) {
+      parts.push(selCount === 1 ? t("oneCodeSelected") : t("manyCodesSelected", { n: selCount }));
+    }
+    if (excCount > 0) {
+      parts.push(`NOT ${excCount}`);
+    }
+    $("active-codes-summary").textContent = parts.join(" · ");
   } else {
     activeBar.classList.add("hidden");
   }
 
+  const pinnedKeys = new Map(state.pinned.map((c, i) => [codeKey(c, prefix()), i + 1]));
   const filterNorm = normalizeText(state.codeTreeFilter.trim());
   const container = $("code-tree-container");
   container.innerHTML = "";
@@ -1236,9 +1725,16 @@ function renderCodeTree() {
     const hasChildren = node.children.size > 0;
     const isExpanded = filterNorm ? true : state.expandedPaths.has(pathKey);
     const isSelected = state.selectedCodePaths.has(pathKey);
+    const isExcluded = state.excludedCodePaths.has(pathKey);
+    const meta = getCodeMeta(node.code || node.path);
+    const pinSlot = pinnedKeys.get(pathKey);
 
     const row = document.createElement("div");
-    row.className = "tree-row" + (isSelected ? " selected" : "") + (node.totalCount === 0 ? " dimmed" : "");
+    row.className =
+      "tree-row" +
+      (isSelected ? " selected" : "") +
+      (isExcluded ? " excluded" : "") +
+      (node.totalCount === 0 ? " dimmed" : "");
     row.style.paddingLeft = `${8 + depth * 20}px`;
 
     const toggle = document.createElement("button");
@@ -1254,10 +1750,33 @@ function renderCodeTree() {
     }
     row.appendChild(toggle);
 
+    if (meta.color) {
+      row.appendChild(makeColorDot(meta.color));
+    }
+    if (pinSlot) {
+      const star = document.createElement("span");
+      star.className = "tree-pin-star";
+      star.textContent = "★";
+      star.title = `#${pinSlot}`;
+      row.appendChild(star);
+    }
+
     const nameSpan = document.createElement("span");
-    nameSpan.className = "tree-name";
-    nameSpan.textContent = node.name;
+    nameSpan.className = "tree-name tree-label";
+    nameSpan.textContent = (isExcluded ? "− " : "") + node.name;
     row.appendChild(nameSpan);
+
+    if (meta.memo) {
+      const memoBtn = document.createElement("button");
+      memoBtn.className = "tree-memo-badge";
+      memoBtn.textContent = "✎";
+      memoBtn.title = meta.memo.slice(0, 140);
+      memoBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openCodeMetaModal(node);
+      });
+      row.appendChild(memoBtn);
+    }
 
     const countSpan = document.createElement("span");
     countSpan.className = "tree-count";
@@ -1267,20 +1786,18 @@ function renderCodeTree() {
     const menuBtn = document.createElement("button");
     menuBtn.className = "tree-menu-btn";
     menuBtn.textContent = "⋮";
-    menuBtn.title = t("renameMoveTitle");
+    menuBtn.title = node.path.replace(/\//g, " › ");
     menuBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      openPromptModal({
-        title: t("renameMoveTitle"),
-        desc: t("renameMoveDesc", { path: node.path.replace(/\//g, " › ") }),
-        initialValue: node.path,
-        onConfirm: (val) => renameCodeBranch(node.path, val)
-      });
+      openCodeActionsSheet(node);
     });
     row.appendChild(menuBtn);
 
     row.addEventListener("click", () => {
-      if (state.selectedCodePaths.has(pathKey)) {
+      if (state.excludedCodePaths.has(pathKey)) {
+        state.excludedCodePaths.delete(pathKey);
+        state.selectedCodePaths.add(pathKey);
+      } else if (state.selectedCodePaths.has(pathKey)) {
         state.selectedCodePaths.delete(pathKey);
       } else {
         state.selectedCodePaths.add(pathKey);
@@ -1308,6 +1825,184 @@ function renderCodeTree() {
   } else {
     container.appendChild(frag);
   }
+}
+
+function closeCodeActionsSheet() {
+  $("code-actions-backdrop").classList.add("hidden");
+}
+
+function openCodeActionsSheet(node) {
+  const pathKey = node.path.toLowerCase();
+  const pretty = node.path.replace(/\//g, " › ");
+  const codeTag = node.code || makeCode(node.path, allCodes(), prefix());
+  const isPinned = state.pinned.some((c) => codeKey(c, prefix()) === pathKey);
+  const isExcluded = state.excludedCodePaths.has(pathKey);
+  const editable = isEditable();
+
+  $("code-actions-title").textContent = pretty;
+  const list = $("code-actions-list");
+  list.innerHTML = "";
+
+  const addAction = (label, onClick, { danger = false } = {}) => {
+    const btn = document.createElement("button");
+    btn.className = "action-sheet-item" + (danger ? " danger" : "");
+    btn.textContent = label;
+    btn.addEventListener("click", () => {
+      closeCodeActionsSheet();
+      onClick();
+    });
+    list.appendChild(btn);
+  };
+
+  if (codeTag) {
+    addAction(isPinned ? t("actionUnpin") : t("actionPin"), () => togglePinCode(codeTag));
+  }
+
+  addAction(isExcluded ? t("actionStopExclude") : t("actionExclude"), () => {
+    if (isExcluded) {
+      state.excludedCodePaths.delete(pathKey);
+    } else {
+      state.selectedCodePaths.delete(pathKey);
+      state.excludedCodePaths.add(pathKey);
+    }
+    state.segmentsLimit = PAGE_SIZE;
+    state.dirtyTabs.add("tab-segments");
+    renderCodeTree();
+  });
+
+  if (editable) {
+    addAction(t("actionMemoColor"), () => openCodeMetaModal(node));
+
+    addAction(t("actionNewSubcode"), () => {
+      openPromptModal({
+        title: t("newSubcodeTitle", { path: pretty }),
+        desc: t("newCodeDesc"),
+        initialValue: `${node.path}/`,
+        onConfirm: (val) => {
+          const created = makeCode(val, allCodes(), prefix());
+          if (!created) return;
+          rememberCodes([created]);
+          state.expandedPaths.add(pathKey);
+          markCodebookDirty();
+          renderCodeTree();
+          showToast(t("codeCreated", { code: codePathLabel(created, prefix()) }));
+        }
+      });
+    });
+
+    addAction(t("actionRenameMove"), () => {
+      openPromptModal({
+        title: t("renameMoveTitle"),
+        desc: t("renameMoveDesc", { path: pretty }),
+        initialValue: node.path,
+        onConfirm: (val) => renameCodeBranch(node.path, val)
+      });
+    });
+
+    addAction(t("actionMergeInto"), () => {
+      openPromptModal({
+        title: t("mergeTitle"),
+        desc: t("mergeDesc", { path: pretty }),
+        initialValue: "",
+        onConfirm: (val) => mergeCodeBranch(node.path, val)
+      });
+    });
+
+    addAction(t("actionDeleteCode"), () => deleteCodeBranch(node), { danger: true });
+  }
+
+  $("code-actions-backdrop").classList.remove("hidden");
+}
+
+let activeMetaNode = null;
+let selectedMetaColor = null;
+
+function closeCodeMetaModal() {
+  $("code-meta-backdrop").classList.add("hidden");
+  activeMetaNode = null;
+}
+
+function openCodeMetaModal(node) {
+  activeMetaNode = node;
+  const pathKey = node.path.toLowerCase();
+  const pretty = node.path.replace(/\//g, " › ");
+  const meta = getCodeMeta(node.code || node.path);
+  selectedMetaColor = meta.color || null;
+
+  $("code-meta-title").textContent = t("codeMetaTitle", { path: pretty });
+  $("meta-memo-input").value = meta.memo || "";
+
+  const hasSubcodes = node.children && node.children.size > 0;
+  $("meta-apply-subcodes-wrap").classList.toggle("hidden", !hasSubcodes);
+  $("meta-apply-subcodes").checked = false;
+
+  const swatches = $("meta-color-swatches");
+  swatches.innerHTML = "";
+
+  const noneBtn = document.createElement("button");
+  noneBtn.type = "button";
+  noneBtn.className = "color-swatch" + (!selectedMetaColor ? " selected" : "");
+  noneBtn.textContent = "∅";
+  noneBtn.title = "None";
+  noneBtn.addEventListener("click", () => {
+    selectedMetaColor = null;
+    swatches.querySelectorAll(".color-swatch").forEach((b) => b.classList.remove("selected"));
+    noneBtn.classList.add("selected");
+  });
+  swatches.appendChild(noneBtn);
+
+  for (const c of CODE_COLORS) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "color-swatch" + (selectedMetaColor === c.value ? " selected" : "");
+    btn.style.backgroundColor = c.value;
+    btn.title = c.name;
+    btn.addEventListener("click", () => {
+      selectedMetaColor = c.value;
+      swatches.querySelectorAll(".color-swatch").forEach((b) => b.classList.remove("selected"));
+      btn.classList.add("selected");
+    });
+    swatches.appendChild(btn);
+  }
+
+  $("code-meta-backdrop").classList.remove("hidden");
+  setTimeout(() => $("meta-memo-input").focus(), 40);
+}
+
+function saveCodeMetaModal() {
+  if (!activeMetaNode) return;
+  const node = activeMetaNode;
+  const pathKey = node.path.toLowerCase();
+  const prev = state.codeMeta.get(pathKey);
+  const memo = $("meta-memo-input").value.trim();
+  const color = normalizeColor(selectedMetaColor);
+
+  state.codeMeta.set(pathKey, {
+    color,
+    memo,
+    updatedAt: metaTime(prev)
+  });
+
+  if ($("meta-apply-subcodes").checked && node.children && node.children.size > 0) {
+    const descendants = collectDescendantCodes(node);
+    for (const c of descendants) {
+      const dk = codeKey(c, prefix());
+      if (dk === pathKey) continue;
+      const dPrev = state.codeMeta.get(dk);
+      state.codeMeta.set(dk, {
+        color,
+        memo: dPrev && !dPrev.removed ? dPrev.memo || "" : "",
+        updatedAt: metaTime(dPrev)
+      });
+    }
+  }
+
+  saveCodeMetaState();
+  markCodebookDirty();
+  closeCodeMetaModal();
+  markAllTabsDirty();
+  renderActiveTab();
+  showToast(t("codeMetaSaved"), 1800);
 }
 
 function renderDocs() {
@@ -1402,33 +2097,54 @@ function toggleDocActive(docKey) {
   renderDocs();
 }
 
+function codesMatchingPath(root, pathKey) {
+  const out = new Set();
+  function visit(node) {
+    if (node.path && node.path.toLowerCase() === pathKey) {
+      if (state.includeSubcodes) {
+        for (const c of collectDescendantCodes(node)) out.add(c);
+      } else if (node.code) {
+        out.add(node.code);
+      }
+      return;
+    }
+    for (const ch of node.children.values()) visit(ch);
+  }
+  visit(root);
+  return out;
+}
+
 function getFilteredSegments() {
   const activeAnns = annotationsInActiveDocs();
   const parsed = parseSearchQuery(state.segmentSearchRaw);
+  const root = buildCodeTree(allCodes(), prefix());
 
-  let allowedCodes = null;
-  if (state.selectedCodePaths.size > 0) {
-    allowedCodes = new Set();
-    const root = buildCodeTree(allCodes(), prefix());
-    function visit(node) {
-      if (node.path && state.selectedCodePaths.has(node.path.toLowerCase())) {
-        if (state.includeSubcodes) {
-          for (const c of collectDescendantCodes(node)) allowedCodes.add(c);
-        } else if (node.code) {
-          allowedCodes.add(node.code);
-        }
-      }
-      for (const ch of node.children.values()) visit(ch);
-    }
-    visit(root);
+  const selectedSets = [...state.selectedCodePaths].map((pk) => codesMatchingPath(root, pk));
+  const excludedCodes = new Set();
+  for (const pk of state.excludedCodePaths) {
+    for (const c of codesMatchingPath(root, pk)) excludedCodes.add(c);
   }
 
-  const segments = activeAnns.filter((ann) => {
+  // Filter before color filter so we know available highlight colors in this slice
+  const preColor = activeAnns.filter((ann) => {
     const codes = getAnnotationCodes(ann, prefix());
-    if (allowedCodes) {
-      if (!codes.some((c) => allowedCodes.has(c))) return false;
+    if (selectedSets.length > 0) {
+      if (state.codeQueryMode === "and" && selectedSets.length >= 2) {
+        if (!selectedSets.every((set) => codes.some((c) => set.has(c)))) return false;
+      } else {
+        if (!selectedSets.some((set) => codes.some((c) => set.has(c)))) return false;
+      }
     } else {
       if (codes.length === 0) return false;
+    }
+
+    if (excludedCodes.size > 0 && codes.some((c) => excludedCodes.has(c))) {
+      return false;
+    }
+
+    if (state.segmentTypeFilter) {
+      const aType = (ann.data?.annotationType || "highlight").toLowerCase();
+      if (aType !== state.segmentTypeFilter) return false;
     }
 
     if (parsed) {
@@ -1445,22 +2161,76 @@ function getFilteredSegments() {
     return true;
   });
 
-  return { segments, parsed };
+  const availableColors = [...new Set(preColor.map((a) => (a.data?.annotationColor || "").toLowerCase()).filter(Boolean))];
+  if (state.segmentColorFilter && !availableColors.includes(state.segmentColorFilter)) {
+    state.segmentColorFilter = "";
+  }
+
+  const filtered = state.segmentColorFilter
+    ? preColor.filter((a) => (a.data?.annotationColor || "").toLowerCase() === state.segmentColorFilter)
+    : preColor;
+
+  const segments = sortSegments(filtered, state.segmentSort, state.workByAnnKey);
+  return { segments, parsed, availableColors, root };
 }
 
 function renderSegments() {
-  const { segments, parsed } = getFilteredSegments();
+  const { segments, parsed, availableColors, root } = getFilteredSegments();
   $("segments-count").textContent =
     segments.length === 1 ? t("oneSegment") : t("manySegments", { n: segments.length });
 
+  // Sync toolbar selects & boolean OR/AND switch
+  $("seg-sort").value = state.segmentSort;
+  $("seg-type-filter").value = state.segmentTypeFilter;
+  const boolWrap = $("seg-bool-switch");
+  boolWrap.classList.toggle("hidden", state.selectedCodePaths.size < 2);
+  $("btn-seg-or").classList.toggle("active", state.codeQueryMode !== "and");
+  $("btn-seg-and").classList.toggle("active", state.codeQueryMode === "and");
+
+  // Dynamic highlight color filter dots (shown when >1 color present)
+  const dotsWrap = $("seg-color-dots");
+  dotsWrap.innerHTML = "";
+  if (availableColors.length > 1) {
+    dotsWrap.classList.remove("hidden");
+    for (const col of availableColors) {
+      const dot = document.createElement("button");
+      dot.type = "button";
+      dot.className = "hl-color-dot" + (state.segmentColorFilter === col ? " active" : "");
+      dot.style.backgroundColor = col;
+      dot.title = col;
+      dot.addEventListener("click", () => {
+        state.segmentColorFilter = state.segmentColorFilter === col ? "" : col;
+        state.segmentsLimit = PAGE_SIZE;
+        renderSegments();
+      });
+      dotsWrap.appendChild(dot);
+    }
+  } else {
+    dotsWrap.classList.add("hidden");
+  }
+
+  // Context chips (selected codes + excluded NOT codes + active docs)
   const ctxWrap = $("segments-context-chips");
   ctxWrap.innerHTML = "";
   for (const pathKey of state.selectedCodePaths) {
     const chip = document.createElement("button");
     chip.className = "chip active";
-    chip.textContent = `${pathKey.replace(/\//g, " › ")} ✕`;
+    const dot = makeColorDot(getCodeColor(pathKey));
+    if (dot) chip.appendChild(dot);
+    chip.appendChild(document.createTextNode(`${pathKey.replace(/\//g, " › ")} ✕`));
     chip.addEventListener("click", () => {
       state.selectedCodePaths.delete(pathKey);
+      state.dirtyTabs.add("tab-codes");
+      renderSegments();
+    });
+    ctxWrap.appendChild(chip);
+  }
+  for (const pathKey of state.excludedCodePaths) {
+    const chip = document.createElement("button");
+    chip.className = "chip excluded-chip";
+    chip.textContent = `NOT ${pathKey.replace(/\//g, " › ")} ✕`;
+    chip.addEventListener("click", () => {
+      state.excludedCodePaths.delete(pathKey);
       state.dirtyTabs.add("tab-codes");
       renderSegments();
     });
@@ -1479,6 +2249,37 @@ function renderSegments() {
     ctxWrap.appendChild(chip);
   }
 
+  // Code memo banner when exactly 1 code is selected
+  const memoBar = $("seg-code-memo");
+  if (state.selectedCodePaths.size === 1) {
+    const singleKey = [...state.selectedCodePaths][0];
+    let matchedNode = null;
+    function findNode(n) {
+      if (n.path && n.path.toLowerCase() === singleKey) {
+        matchedNode = n;
+        return;
+      }
+      for (const ch of n.children.values()) if (!matchedNode) findNode(ch);
+    }
+    findNode(root);
+    const meta = getCodeMeta(singleKey);
+    memoBar.innerHTML = "";
+    const textEl = document.createElement("div");
+    textEl.className = meta.memo ? "seg-memo-text" : "seg-memo-text seg-memo-empty";
+    textEl.textContent = meta.memo || t("noMemoYet");
+    memoBar.appendChild(textEl);
+    if (isEditable() && matchedNode) {
+      const editBtn = document.createElement("button");
+      editBtn.className = "btn btn-ghost btn-xs";
+      editBtn.textContent = meta.memo ? t("editBtn") : t("addMemoBtn");
+      editBtn.addEventListener("click", () => openCodeMetaModal(matchedNode));
+      memoBar.appendChild(editBtn);
+    }
+    memoBar.classList.remove("hidden");
+  } else {
+    memoBar.classList.add("hidden");
+  }
+
   const listEl = $("segments-list");
   listEl.innerHTML = "";
   if (!segments.length) {
@@ -1486,20 +2287,49 @@ function renderSegments() {
     return;
   }
 
-  const grouped = groupSegmentsByWork(segments, state.workByAnnKey);
   const frag = document.createDocumentFragment();
   let shown = 0;
 
-  for (const { work, items } of grouped) {
-    if (shown >= state.segmentsLimit) break;
-    const header = document.createElement("div");
-    header.className = "work-group-header";
-    header.textContent = formatWorkHeader(work);
-    frag.appendChild(header);
-    for (const ann of items) {
+  if (state.segmentSort === "newest" || state.segmentSort === "oldest") {
+    for (const ann of segments) {
       if (shown >= state.segmentsLimit) break;
-      frag.appendChild(createAnnotationCard(ann, parsed, false));
+      frag.appendChild(createAnnotationCard(ann, parsed, true));
       shown++;
+    }
+  } else if (state.segmentSort === "color") {
+    const byColor = new Map();
+    for (const ann of segments) {
+      const col = (ann.data?.annotationColor || "#ffd400").toLowerCase();
+      if (!byColor.has(col)) byColor.set(col, []);
+      byColor.get(col).push(ann);
+    }
+    for (const [col, items] of byColor) {
+      if (shown >= state.segmentsLimit) break;
+      const header = document.createElement("div");
+      header.className = "work-group-header";
+      const dot = makeColorDot(col);
+      if (dot) header.appendChild(dot);
+      header.appendChild(document.createTextNode(` ${col.toUpperCase()} (${items.length})`));
+      frag.appendChild(header);
+      for (const ann of items) {
+        if (shown >= state.segmentsLimit) break;
+        frag.appendChild(createAnnotationCard(ann, parsed, true));
+        shown++;
+      }
+    }
+  } else {
+    const grouped = groupSegmentsByWork(segments, state.workByAnnKey);
+    for (const { work, items } of grouped) {
+      if (shown >= state.segmentsLimit) break;
+      const header = document.createElement("div");
+      header.className = "work-group-header";
+      header.textContent = formatWorkHeader(work);
+      frag.appendChild(header);
+      for (const ann of items) {
+        if (shown >= state.segmentsLimit) break;
+        frag.appendChild(createAnnotationCard(ann, parsed, false));
+        shown++;
+      }
     }
   }
 
@@ -1567,18 +2397,31 @@ function renderPicker() {
   const root = buildCodeTree(codes, prefix());
 
   const recWrap = $("picker-recent");
-  const validRecents = state.recent.filter((c) => codes.includes(c)).slice(0, 6);
-  if (validRecents.length && !state.pickerSearch.trim()) {
+  const codeSet = new Set(codes);
+  const validPinned = state.pinned.filter((c) => codeSet.has(c));
+  const pinnedKeySet = new Set(validPinned.map((c) => codeKey(c, prefix())));
+  const validRecents = state.recent
+    .filter((c) => codeSet.has(c) && !pinnedKeySet.has(codeKey(c, prefix())))
+    .slice(0, 6);
+  const quickStrip = [
+    ...validPinned.map((c, idx) => ({ code: c, pinned: true, slot: idx + 1 })),
+    ...validRecents.map((c) => ({ code: c, pinned: false, slot: null }))
+  ];
+
+  if (quickStrip.length && !state.pickerSearch.trim()) {
     recWrap.classList.remove("hidden");
     recWrap.innerHTML = "";
-    for (const code of validRecents) {
-      const st = pickerTagState(code);
+    for (const item of quickStrip) {
+      const st = pickerTagState(item.code);
       const btn = document.createElement("button");
       btn.className = "chip" + (st === "all" ? " active" : "");
-      btn.dataset.code = code;
-      btn.textContent = `${st === "all" ? "✓ " : st === "some" ? "– " : ""}${codePathLabel(code, prefix())}`;
+      btn.dataset.code = item.code;
+      const dot = makeColorDot(getCodeColor(item.code));
+      if (dot) btn.appendChild(dot);
+      const prefixMark = `${item.pinned ? `★${item.slot} ` : ""}${st === "all" ? "✓ " : st === "some" ? "– " : ""}`;
+      btn.appendChild(document.createTextNode(`${prefixMark}${codePathLabel(item.code, prefix())}`));
       btn.addEventListener("click", () =>
-        toggleCodeInstant(state.pickerTargetKeys, code, null, { fromPicker: true })
+        toggleCodeInstant(state.pickerTargetKeys, item.code, null, { fromPicker: true })
       );
       recWrap.appendChild(btn);
     }
@@ -1615,6 +2458,7 @@ function renderPicker() {
       createRow.textContent = t("pickerCreate", { code: codePathLabel(candidate, prefix()) });
       createRow.addEventListener("click", () => {
         toggleCodeInstant(state.pickerTargetKeys, candidate, true, { fromPicker: true });
+        markCodebookDirty();
         state.pickerSearch = "";
         $("picker-search").value = "";
         renderPicker();
@@ -1704,6 +2548,9 @@ function createPickerCodeRow(label, codeTag, hasChildren, onDrill) {
   });
   row.appendChild(check);
 
+  const dot = makeColorDot(getCodeColor(codeTag));
+  if (dot) row.appendChild(dot);
+
   const labelEl = document.createElement("div");
   labelEl.className = "picker-label";
   labelEl.textContent = label;
@@ -1760,6 +2607,7 @@ function openSettings() {
   libSel.value = state.settings.activeLibraryKey;
   $("set-autosync").value = String(state.settings.autoSyncSeconds ?? 20);
   $("set-prefix").value = state.settings.prefix || "cod:";
+  $("set-sync-codebook-note").checked = state.settings.syncCodebookNote !== false;
   $("set-theme").value = state.settings.theme || "auto";
 
   const locale = getLanguage() === "pt" ? "pt-BR" : "en-US";
@@ -1909,6 +2757,7 @@ function wireEvents() {
         const code = makeCode(val, allCodes(), prefix());
         if (!code) return;
         rememberCodes([code]);
+        markCodebookDirty();
         renderCodeTree();
         showToast(t("codeCreated", { code: codePathLabel(code, prefix()) }));
       }
@@ -1938,6 +2787,7 @@ function wireEvents() {
     const used = usedCodesSet();
     state.codebook = new Set([...state.codebook].filter((c) => used.has(c)));
     Storage.saveCodebook(state.cache.libraryKey, state.codebook, isCurrentCode);
+    markCodebookDirty();
     renderCodeTree();
     showToast(t("unusedRemoved"));
   });
@@ -1947,6 +2797,7 @@ function wireEvents() {
   });
   $("btn-clear-selected-codes").addEventListener("click", () => {
     state.selectedCodePaths.clear();
+    state.excludedCodePaths.clear();
     state.dirtyTabs.add("tab-segments");
     renderCodeTree();
   });
@@ -1986,6 +2837,26 @@ function wireEvents() {
     state.segmentsLimit = PAGE_SIZE;
     renderSegments();
   });
+  $("seg-sort").addEventListener("change", (e) => {
+    state.segmentSort = e.target.value;
+    state.segmentsLimit = PAGE_SIZE;
+    renderSegments();
+  });
+  $("seg-type-filter").addEventListener("change", (e) => {
+    state.segmentTypeFilter = e.target.value;
+    state.segmentsLimit = PAGE_SIZE;
+    renderSegments();
+  });
+  $("btn-seg-or").addEventListener("click", () => {
+    state.codeQueryMode = "or";
+    state.segmentsLimit = PAGE_SIZE;
+    renderSegments();
+  });
+  $("btn-seg-and").addEventListener("click", () => {
+    state.codeQueryMode = "and";
+    state.segmentsLimit = PAGE_SIZE;
+    renderSegments();
+  });
   $("chk-include-subcodes").addEventListener("change", (e) => {
     state.includeSubcodes = e.target.checked;
     state.segmentsLimit = PAGE_SIZE;
@@ -2010,6 +2881,25 @@ function wireEvents() {
   $("picker-search").addEventListener("input", (e) => {
     state.pickerSearch = e.target.value;
     renderPicker();
+  });
+
+  // Code Actions Sheet & Code Memo/Color Modal
+  $("btn-code-actions-close").addEventListener("click", closeCodeActionsSheet);
+  $("code-actions-backdrop").addEventListener("click", (e) => {
+    if (e.target === $("code-actions-backdrop")) closeCodeActionsSheet();
+  });
+  $("btn-code-meta-cancel").addEventListener("click", closeCodeMetaModal);
+  $("btn-code-meta-save").addEventListener("click", saveCodeMetaModal);
+  $("code-meta-backdrop").addEventListener("click", (e) => {
+    if (e.target === $("code-meta-backdrop")) closeCodeMetaModal();
+  });
+  $("meta-memo-input").addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      saveCodeMetaModal();
+    } else if (e.key === "Escape") {
+      closeCodeMetaModal();
+    }
   });
 
   // Settings
@@ -2042,10 +2932,21 @@ function wireEvents() {
     if (state.cache?.libraryKey) {
       state.codebook = Storage.getCodebook(state.cache.libraryKey, isCurrentCode);
       state.recent = Storage.getRecent(state.cache.libraryKey, isCurrentCode);
+      state.pinned = Storage.getPinned(state.cache.libraryKey, isCurrentCode);
+      state.codeMeta = Storage.getCodeMeta(state.cache.libraryKey, next);
+      if (state.cache?.syncNotes) mergeSyncNotesIntoState(state.cache.syncNotes);
     }
     rebuildIndexes();
     renderActiveTab();
     showToast(t("prefixChanged", { prefix: next }));
+  });
+  $("set-sync-codebook-note").addEventListener("change", (e) => {
+    state.settings = Storage.saveSettings({ syncCodebookNote: e.target.checked });
+    if (e.target.checked && state.cache?.syncNotes) {
+      mergeSyncNotesIntoState(state.cache.syncNotes);
+      rebuildIndexes();
+      renderActiveTab();
+    }
   });
   $("set-theme").addEventListener("change", (e) => {
     state.settings = Storage.saveSettings({ theme: e.target.value });

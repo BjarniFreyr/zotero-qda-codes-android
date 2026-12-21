@@ -1,5 +1,5 @@
 // QDA Codes Android — Main Application Controller
-// v7: Syncable codebook note (colors & memos), inline comments, pinned & in-vivo coding, boolean queries (OR/AND/NOT), sorting & filters, full CRUD
+// v8: Analytical matrices (Code x Doc/Collection, Co-occurrence) + CSV/Markdown/JSON/REFI-QDA export & import
 
 import { Storage, emptyOutbox, countOutboxItems } from "./storage.js";
 import { ZoteroApiClient } from "./zotero-api.js";
@@ -40,6 +40,23 @@ import {
   inVivoCandidate,
   sortSegments
 } from "./qda-core.js";
+import {
+  isoDate,
+  buildCodeDocMatrix,
+  buildCooccurrenceMatrix,
+  exportSegmentsCSV,
+  exportSegmentsMarkdown,
+  exportCodeDocMatrixCSV,
+  exportCodeDocMatrixTSV,
+  exportCooccurrenceCSV,
+  exportCooccurrenceTSV,
+  exportCodebookMarkdown,
+  exportCodebookJSON,
+  exportCodebookQDC,
+  parseCodebookJSON,
+  parseCodebookQDC,
+  downloadTextFile
+} from "./qda-analytics.js";
 
 const $ = (id) => document.getElementById(id);
 const PAGE_SIZE = 60;
@@ -63,7 +80,7 @@ const state = {
 
   // UI state
   activeTab: "tab-inbox",
-  dirtyTabs: new Set(["tab-inbox", "tab-codes", "tab-docs", "tab-segments"]),
+  dirtyTabs: new Set(["tab-inbox", "tab-codes", "tab-docs", "tab-segments", "tab-matrices"]),
   inboxFilter: "uncoded",
   inboxDocKey: "",
   inboxLimit: PAGE_SIZE,
@@ -83,6 +100,12 @@ const state = {
   codeTreeFilter: "",
   docFilter: "",
   selectedAnnKeys: new Set(),
+
+  // Matrix UI state
+  matrixMode: "doc", // "doc" | "cooc"
+  matrixByCollection: false,
+  matrixView: "heatmap", // "heatmap" | "bubbles"
+  matrixSelectedOnly: false,
 
   // Code picker state
   pickerOpen: false,
@@ -303,6 +326,7 @@ function markAllTabsDirty() {
   state.dirtyTabs.add("tab-codes");
   state.dirtyTabs.add("tab-docs");
   state.dirtyTabs.add("tab-segments");
+  state.dirtyTabs.add("tab-matrices");
 }
 
 // ---------- Outbox (Offline Queue + Delta Merge) ----------
@@ -1321,6 +1345,7 @@ function renderActiveTab() {
   else if (tab === "tab-codes") renderCodeTree();
   else if (tab === "tab-docs") renderDocs();
   else if (tab === "tab-segments") renderSegments();
+  else if (tab === "tab-matrices") renderMatrices();
   state.dirtyTabs.delete(tab);
 }
 
@@ -2093,6 +2118,7 @@ function toggleDocActive(docKey) {
   else state.activeDocKeys.add(docKey);
   state.dirtyTabs.add("tab-codes");
   state.dirtyTabs.add("tab-segments");
+  state.dirtyTabs.add("tab-matrices");
   state.segmentsLimit = PAGE_SIZE;
   renderDocs();
 }
@@ -2346,6 +2372,520 @@ function renderSegments() {
   }
 
   listEl.appendChild(frag);
+}
+
+// ---------- Analytical Matrices (Tab 5) ----------
+
+function currentScopeLabel() {
+  if (!state.scopeCollectionKey) return t("scopeEntireLibrary");
+  const col = (state.cache?.collections || []).find((c) => c.key === state.scopeCollectionKey);
+  return col?.data?.name || state.scopeCollectionKey;
+}
+
+function getCurrentCodeDocMatrix() {
+  const codes = allCodes();
+  const root = buildCodeTree(codes, prefix());
+  const anns = state.matrixByCollection ? annotationsInScope() : annotationsInActiveDocs();
+  computeTreeCounts(root, anns, prefix());
+  return buildCodeDocMatrix({
+    root,
+    annotations: anns,
+    docsList: state.docsList,
+    collections: state.cache?.collections || [],
+    collectionDescendants: state.collectionDescendants,
+    scopeCollectionKey: state.scopeCollectionKey,
+    activeDocKeys: state.activeDocKeys,
+    workByAnnKey: state.workByAnnKey,
+    prefix: prefix(),
+    includeSubcodes: state.includeSubcodes,
+    byCollection: state.matrixByCollection,
+    hideEmpty: true,
+    expandedPaths: null,
+    getCodeColor,
+    unfiledLabel: t("matUnfiled")
+  });
+}
+
+function getCurrentCoocMatrix() {
+  const codes = allCodes();
+  const root = buildCodeTree(codes, prefix());
+  const anns = annotationsInActiveDocs();
+  computeTreeCounts(root, anns, prefix());
+  return buildCooccurrenceMatrix({
+    root,
+    annotations: anns,
+    prefix: prefix(),
+    includeSubcodes: state.includeSubcodes,
+    selectedCodePaths: state.selectedCodePaths,
+    selectedOnly: state.matrixSelectedOnly,
+    getCodeColor
+  });
+}
+
+function heatBg(count, maxVal) {
+  if (!count || !maxVal) return "";
+  const alpha = 0.12 + 0.52 * (count / maxVal);
+  return `rgba(37, 99, 235, ${alpha.toFixed(2)})`;
+}
+
+function makeBubbleEl(count, maxVal) {
+  const wrap = document.createElement("span");
+  wrap.className = "matrix-bubble-wrap";
+  const b = document.createElement("span");
+  b.className = "matrix-bubble";
+  const ratio = maxVal > 0 ? Math.sqrt(count / maxVal) : 0;
+  const size = Math.round(16 + 18 * ratio);
+  b.style.width = `${size}px`;
+  b.style.height = `${size}px`;
+  b.textContent = String(count);
+  wrap.appendChild(b);
+  return wrap;
+}
+
+function drillDownDocCell(row, col) {
+  state.selectedCodePaths = new Set([row.pathKey]);
+  state.excludedCodePaths.clear();
+  state.codeQueryMode = "or";
+  state.segmentsLimit = PAGE_SIZE;
+
+  if (col.type === "doc") {
+    state.activeDocKeys = new Set([col.key]);
+    state.dirtyTabs.add("tab-codes");
+    state.dirtyTabs.add("tab-docs");
+    state.dirtyTabs.add("tab-segments");
+  } else if (col.type === "collection") {
+    state.scopeCollectionKey = col.key;
+    state.activeDocKeys.clear();
+    markAllTabsDirty();
+  } else if (col.type === "unfiled") {
+    state.activeDocKeys = new Set(col.docKeys || []);
+    state.dirtyTabs.add("tab-codes");
+    state.dirtyTabs.add("tab-docs");
+    state.dirtyTabs.add("tab-segments");
+  }
+  switchTab("tab-segments");
+}
+
+function drillDownCoocCell(codeA, codeB) {
+  state.excludedCodePaths.clear();
+  state.segmentsLimit = PAGE_SIZE;
+  if (codeA.pathKey === codeB.pathKey) {
+    state.selectedCodePaths = new Set([codeA.pathKey]);
+    state.codeQueryMode = "or";
+  } else {
+    state.selectedCodePaths = new Set([codeA.pathKey, codeB.pathKey]);
+    state.codeQueryMode = "and";
+  }
+  state.dirtyTabs.add("tab-codes");
+  state.dirtyTabs.add("tab-segments");
+  switchTab("tab-segments");
+}
+
+function renderMatrices() {
+  const isDocMode = state.matrixMode === "doc";
+  $("btn-mat-mode-doc").classList.toggle("active", isDocMode);
+  $("btn-mat-mode-cooc").classList.toggle("active", !isDocMode);
+
+  $("mat-dim-select").classList.toggle("hidden", !isDocMode);
+  $("mat-dim-select").value = state.matrixByCollection ? "collections" : "docs";
+  $("mat-view-select").value = state.matrixView;
+  $("chk-mat-include-subcodes").checked = state.includeSubcodes;
+
+  const canFilterSel = !isDocMode && state.selectedCodePaths.size >= 2;
+  $("mat-selected-only-wrap").classList.toggle("hidden", !canFilterSel);
+  $("chk-mat-selected-only").checked = state.matrixSelectedOnly;
+
+  const container = $("matrix-container");
+  container.innerHTML = "";
+
+  if (isDocMode) {
+    const data = getCurrentCodeDocMatrix();
+    $("mat-summary").textContent = t("matSummaryDoc", {
+      rows: data.rows.length,
+      cols: data.columns.length,
+      dim: state.matrixByCollection ? t("matDimCols") : t("matDimDocs")
+    });
+
+    if (!data.rows.length || !data.columns.length) {
+      container.innerHTML = `<div class="empty-state">${escapeHtml(t("matEmptyDoc"))}</div>`;
+      return;
+    }
+
+    const scroll = document.createElement("div");
+    scroll.className = "matrix-scroll";
+    const table = document.createElement("table");
+    table.className = "matrix-table";
+
+    const thead = document.createElement("thead");
+    const trH = document.createElement("tr");
+    const thCode = document.createElement("th");
+    thCode.textContent = t("matColCode");
+    trH.appendChild(thCode);
+
+    const thTotal = document.createElement("th");
+    thTotal.textContent = t("matColTotal");
+    trH.appendChild(thTotal);
+
+    for (const col of data.columns) {
+      const th = document.createElement("th");
+      th.textContent = col.label;
+      th.title = col.fullTitle;
+      trH.appendChild(th);
+    }
+    thead.appendChild(trH);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    for (const row of data.rows) {
+      const tr = document.createElement("tr");
+
+      const tdCode = document.createElement("td");
+      tdCode.title = row.fullPath;
+      const codeWrap = document.createElement("span");
+      codeWrap.className = "matrix-code-cell";
+      if (row.depth > 0) codeWrap.style.paddingLeft = `${row.depth * 12}px`;
+      const dot = makeColorDot(row.color);
+      if (dot) codeWrap.appendChild(dot);
+      const nameEl = document.createElement("span");
+      nameEl.className = "matrix-code-name";
+      nameEl.textContent = row.name;
+      codeWrap.appendChild(nameEl);
+      tdCode.appendChild(codeWrap);
+      tr.appendChild(tdCode);
+
+      const tdTot = document.createElement("td");
+      tdTot.className = "matrix-total";
+      tdTot.textContent = String(row.total);
+      tr.appendChild(tdTot);
+
+      row.cells.forEach((count, colIdx) => {
+        const td = document.createElement("td");
+        td.className = "matrix-cell" + (count > 0 ? " clickable" : " matrix-zero");
+        if (count > 0) {
+          if (state.matrixView === "bubbles") {
+            td.appendChild(makeBubbleEl(count, data.maxCount));
+          } else {
+            td.textContent = String(count);
+            td.style.backgroundColor = heatBg(count, data.maxCount);
+          }
+          td.title = `${row.fullPath} × ${data.columns[colIdx].fullTitle}: ${count}`;
+          td.addEventListener("click", () => drillDownDocCell(row, data.columns[colIdx]));
+        } else {
+          td.textContent = "·";
+        }
+        tr.appendChild(td);
+      });
+
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    scroll.appendChild(table);
+    container.appendChild(scroll);
+
+    const hint = document.createElement("div");
+    hint.className = "matrix-hint";
+    hint.textContent = t("matHintDrill");
+    container.appendChild(hint);
+  } else {
+    const data = getCurrentCoocMatrix();
+    $("mat-summary").textContent = t("matSummaryCooc", { n: data.codes.length });
+
+    if (data.codes.length < 2) {
+      container.innerHTML = `<div class="empty-state">${escapeHtml(t("matEmptyCooc"))}</div>`;
+      return;
+    }
+
+    const scroll = document.createElement("div");
+    scroll.className = "matrix-scroll";
+    const table = document.createElement("table");
+    table.className = "matrix-table";
+
+    const thead = document.createElement("thead");
+    const trH = document.createElement("tr");
+    const thCorner = document.createElement("th");
+    thCorner.textContent = t("matColCode");
+    trH.appendChild(thCorner);
+    for (const c of data.codes) {
+      const th = document.createElement("th");
+      th.textContent = c.shortLabel;
+      th.title = c.fullPath;
+      trH.appendChild(th);
+    }
+    thead.appendChild(trH);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    data.codes.forEach((rowCode, i) => {
+      const tr = document.createElement("tr");
+
+      const tdCode = document.createElement("td");
+      tdCode.title = rowCode.fullPath;
+      const codeWrap = document.createElement("span");
+      codeWrap.className = "matrix-code-cell";
+      const dot = makeColorDot(rowCode.color);
+      if (dot) codeWrap.appendChild(dot);
+      const nameEl = document.createElement("span");
+      nameEl.className = "matrix-code-name";
+      nameEl.textContent = rowCode.shortLabel;
+      codeWrap.appendChild(nameEl);
+      tdCode.appendChild(codeWrap);
+      tr.appendChild(tdCode);
+
+      data.codes.forEach((colCode, j) => {
+        const count = data.matrix[i][j];
+        const td = document.createElement("td");
+        if (i === j) {
+          td.className = "matrix-cell matrix-diag clickable";
+          td.textContent = String(count);
+          td.title = `${rowCode.fullPath}: ${count}`;
+          td.addEventListener("click", () => drillDownCoocCell(rowCode, rowCode));
+        } else if (count > 0) {
+          td.className = "matrix-cell clickable";
+          if (state.matrixView === "bubbles") {
+            td.appendChild(makeBubbleEl(count, data.maxOffDiag));
+          } else {
+            td.textContent = String(count);
+            td.style.backgroundColor = heatBg(count, data.maxOffDiag);
+          }
+          td.title = `${rowCode.fullPath} + ${colCode.fullPath}: ${count}`;
+          td.addEventListener("click", () => drillDownCoocCell(rowCode, colCode));
+        } else {
+          td.className = "matrix-cell matrix-zero";
+          td.textContent = "·";
+        }
+        tr.appendChild(td);
+      });
+
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    scroll.appendChild(table);
+    container.appendChild(scroll);
+
+    const hint = document.createElement("div");
+    hint.className = "matrix-hint";
+    hint.textContent = t("matHintDrill");
+    container.appendChild(hint);
+  }
+}
+
+// ---------- Export & Import Sheet ----------
+
+function openExportSheet() {
+  if (!state.cache) return;
+  const { segments } = getFilteredSegments();
+  $("exp-seg-count").textContent = `${segments.length}`;
+  $("export-backdrop").classList.remove("hidden");
+}
+
+function closeExportSheet() {
+  $("export-backdrop").classList.add("hidden");
+}
+
+function collectionsByKeyMap() {
+  const m = new Map();
+  for (const c of state.cache?.collections || []) m.set(c.key, c);
+  return m;
+}
+
+function doExportSegmentsCSV() {
+  const { segments } = getFilteredSegments();
+  if (!segments.length) return showToast(t("nothingToExport"));
+  const csv = exportSegmentsCSV(
+    segments,
+    state.workByAnnKey,
+    collectionsByKeyMap(),
+    state.cache.libraryKey,
+    prefix()
+  );
+  const name = `qda-segments-${isoDate()}.csv`;
+  downloadTextFile(name, csv, "text/csv;charset=utf-8");
+  closeExportSheet();
+  showToast(t("exportedToast", { name }));
+}
+
+function doExportSegmentsMarkdown() {
+  const { segments } = getFilteredSegments();
+  if (!segments.length) return showToast(t("nothingToExport"));
+  const selLabels = [...state.selectedCodePaths].map((p) => p.replace(/\//g, " › "));
+  const queryTitle = selLabels.length ? `QDA Segments — ${selLabels.join(", ")}` : "QDA Segments";
+  const md = exportSegmentsMarkdown(segments, state.workByAnnKey, {
+    queryTitle,
+    scopeLabel: currentScopeLabel(),
+    sortMode: state.segmentSort,
+    libraryKey: state.cache.libraryKey,
+    prefix: prefix()
+  });
+  const name = `qda-segments-${isoDate()}.md`;
+  downloadTextFile(name, md, "text/markdown;charset=utf-8");
+  closeExportSheet();
+  showToast(t("exportedToast", { name }));
+}
+
+function doExportCodeDocMatrixCSV() {
+  const data = getCurrentCodeDocMatrix();
+  if (!data.rows.length || !data.columns.length) return showToast(t("nothingToExport"));
+  const csv = exportCodeDocMatrixCSV(data);
+  const dim = state.matrixByCollection ? "collections" : "docs";
+  const name = `qda-matrix-${dim}-${isoDate()}.csv`;
+  downloadTextFile(name, csv, "text/csv;charset=utf-8");
+  closeExportSheet();
+  showToast(t("exportedToast", { name }));
+}
+
+function doExportCoocMatrixCSV() {
+  const data = getCurrentCoocMatrix();
+  if (data.codes.length < 2) return showToast(t("nothingToExport"));
+  const csv = exportCooccurrenceCSV(data);
+  const name = `qda-cooccurrence-${isoDate()}.csv`;
+  downloadTextFile(name, csv, "text/csv;charset=utf-8");
+  closeExportSheet();
+  showToast(t("exportedToast", { name }));
+}
+
+async function doCopyCurrentMatrixTSV() {
+  if (state.matrixMode === "doc") {
+    const data = getCurrentCodeDocMatrix();
+    if (!data.rows.length || !data.columns.length) return showToast(t("nothingToExport"));
+    await navigator.clipboard.writeText(exportCodeDocMatrixTSV(data));
+  } else {
+    const data = getCurrentCoocMatrix();
+    if (data.codes.length < 2) return showToast(t("nothingToExport"));
+    await navigator.clipboard.writeText(exportCooccurrenceTSV(data));
+  }
+  showToast(t("matCopiedTsv"));
+}
+
+function doExportCodebookMarkdown() {
+  const codes = allCodes();
+  if (!codes.length) return showToast(t("nothingToExport"));
+  const root = buildCodeTree(codes, prefix());
+  computeTreeCounts(root, annotationsInActiveDocs(), prefix());
+  const md = exportCodebookMarkdown({
+    libraryName: activeLibraryObj()?.name || "Zotero",
+    prefix: prefix(),
+    scopeLabel: currentScopeLabel(),
+    root,
+    allCodes: codes,
+    getCodeMeta
+  });
+  const name = `qda-codebook-${isoDate()}.md`;
+  downloadTextFile(name, md, "text/markdown;charset=utf-8");
+  closeExportSheet();
+  showToast(t("exportedToast", { name }));
+}
+
+function doExportCodebookJSON() {
+  const codes = allCodes();
+  if (!codes.length) return showToast(t("nothingToExport"));
+  const json = exportCodebookJSON({
+    libraryName: activeLibraryObj()?.name || "Zotero",
+    prefix: prefix(),
+    allCodes: codes,
+    codeMetaMap: state.codeMeta,
+    pinned: state.pinned
+  });
+  const name = `qda-codebook-${isoDate()}.json`;
+  downloadTextFile(name, json, "application/json;charset=utf-8");
+  closeExportSheet();
+  showToast(t("exportedToast", { name }));
+}
+
+function doExportCodebookQDC() {
+  const codes = allCodes();
+  if (!codes.length) return showToast(t("nothingToExport"));
+  const root = buildCodeTree(codes, prefix());
+  const { xml, count } = exportCodebookQDC({ root, getCodeMeta });
+  if (!count) return showToast(t("nothingToExport"));
+  const name = `qda-codebook-${isoDate()}.qdc`;
+  downloadTextFile(name, xml, "application/xml;charset=utf-8");
+  closeExportSheet();
+  showToast(t("exportedToast", { name }));
+}
+
+function importCodebookEntries({ entries, pinned = [] }) {
+  if (!isEditable()) {
+    showToast(t("readOnlyLibrary"));
+    return;
+  }
+  if (!entries.length) {
+    showToast(t("importEmptyFile"));
+    return;
+  }
+
+  let conflicts = 0;
+  for (const e of entries) {
+    const local = getCodeMeta(e.path);
+    const colorDiff = e.color && local.color && e.color !== local.color;
+    const memoDiff = e.memo && local.memo && e.memo !== local.memo;
+    if (colorDiff || memoDiff) conflicts++;
+  }
+
+  const overwrite = conflicts > 0 ? confirm(t("importConflictPrompt", { n: conflicts })) : true;
+  const existing = allCodes();
+  let added = 0;
+  let updated = 0;
+
+  for (const e of entries) {
+    const codeTag = makeCode(e.path, existing, prefix());
+    if (!codeTag) continue;
+    if (!state.codebook.has(codeTag)) {
+      state.codebook.add(codeTag);
+      existing.push(codeTag);
+      added++;
+    }
+    const pk = codeKey(codeTag, prefix());
+    const prev = state.codeMeta.get(pk);
+    const prevLive = prev && !prev.removed ? prev : { color: null, memo: "" };
+    const nextColor = e.color ? (!prevLive.color || overwrite ? e.color : prevLive.color) : prevLive.color;
+    const nextMemo = e.memo ? (!prevLive.memo || overwrite ? e.memo : prevLive.memo) : prevLive.memo;
+
+    if (nextColor !== prevLive.color || nextMemo !== prevLive.memo) {
+      state.codeMeta.set(pk, {
+        color: nextColor || null,
+        memo: nextMemo || "",
+        updatedAt: metaTime(prev)
+      });
+      updated++;
+    }
+  }
+
+  if (pinned.length > 0 && state.pinned.length === 0) {
+    const mapped = [];
+    const seen = new Set();
+    for (const p of pinned) {
+      const codeTag = makeCode(p, existing, prefix());
+      if (!codeTag) continue;
+      const k = codeKey(codeTag, prefix());
+      if (seen.has(k)) continue;
+      seen.add(k);
+      mapped.push(codeTag);
+      if (mapped.length >= MAX_PINNED) break;
+    }
+    if (mapped.length) {
+      state.pinned = mapped;
+      Storage.savePinned(state.cache.libraryKey, state.pinned, isCurrentCode);
+    }
+  }
+
+  Storage.saveCodebook(state.cache.libraryKey, state.codebook, isCurrentCode);
+  saveCodeMetaState();
+  markCodebookDirty();
+  markAllTabsDirty();
+  renderActiveTab();
+  closeExportSheet();
+  showToast(t("importDoneToast", { added, updated }), 3200);
+}
+
+async function handleImportCodebookFile(file, kind) {
+  if (!file || !state.cache) return;
+  try {
+    const text = await file.text();
+    const parsed = kind === "json" ? parseCodebookJSON(text) : parseCodebookQDC(text);
+    importCodebookEntries(parsed);
+  } catch {
+    showToast(kind === "json" ? t("importInvalidJson") : t("importInvalidQdc"), 3500);
+  }
 }
 
 // ---------- Hierarchical Code Picker Bottom Sheet ----------
@@ -2679,6 +3219,7 @@ function wireEvents() {
   $("btn-setup-demo").addEventListener("click", startDemoMode);
 
   // Header
+  $("btn-export-menu").addEventListener("click", openExportSheet);
   $("btn-sync").addEventListener("click", () => performSync({ full: false, silent: false }));
   $("btn-settings").addEventListener("click", openSettings);
   $("btn-status-pill").addEventListener("click", () => {
@@ -2822,12 +3363,14 @@ function wireEvents() {
     }
     state.dirtyTabs.add("tab-codes");
     state.dirtyTabs.add("tab-segments");
+    state.dirtyTabs.add("tab-matrices");
     renderDocs();
   });
   $("btn-docs-none").addEventListener("click", () => {
     state.activeDocKeys.clear();
     state.dirtyTabs.add("tab-codes");
     state.dirtyTabs.add("tab-segments");
+    state.dirtyTabs.add("tab-matrices");
     renderDocs();
   });
 
@@ -2860,6 +3403,7 @@ function wireEvents() {
   $("chk-include-subcodes").addEventListener("change", (e) => {
     state.includeSubcodes = e.target.checked;
     state.segmentsLimit = PAGE_SIZE;
+    state.dirtyTabs.add("tab-matrices");
     renderSegments();
   });
   $("btn-seg-copy-all").addEventListener("click", async () => {
@@ -2871,6 +3415,64 @@ function wireEvents() {
   $("btn-seg-note-all").addEventListener("click", () => {
     const { segments } = getFilteredSegments();
     createZoteroNoteFromSegments(segments);
+  });
+
+  // Matrices tab
+  $("btn-mat-mode-doc").addEventListener("click", () => {
+    state.matrixMode = "doc";
+    renderMatrices();
+  });
+  $("btn-mat-mode-cooc").addEventListener("click", () => {
+    state.matrixMode = "cooc";
+    renderMatrices();
+  });
+  $("mat-dim-select").addEventListener("change", (e) => {
+    state.matrixByCollection = e.target.value === "collections";
+    renderMatrices();
+  });
+  $("mat-view-select").addEventListener("change", (e) => {
+    state.matrixView = e.target.value;
+    renderMatrices();
+  });
+  $("chk-mat-selected-only").addEventListener("change", (e) => {
+    state.matrixSelectedOnly = e.target.checked;
+    renderMatrices();
+  });
+  $("chk-mat-include-subcodes").addEventListener("change", (e) => {
+    state.includeSubcodes = e.target.checked;
+    $("chk-include-subcodes").checked = e.target.checked;
+    state.dirtyTabs.add("tab-segments");
+    renderMatrices();
+  });
+  $("btn-mat-copy-tsv").addEventListener("click", doCopyCurrentMatrixTSV);
+  $("btn-mat-export-csv").addEventListener("click", () => {
+    if (state.matrixMode === "doc") doExportCodeDocMatrixCSV();
+    else doExportCoocMatrixCSV();
+  });
+
+  // Export & Import Sheet
+  $("btn-export-close").addEventListener("click", closeExportSheet);
+  $("export-backdrop").addEventListener("click", (e) => {
+    if (e.target === $("export-backdrop")) closeExportSheet();
+  });
+  $("btn-exp-seg-csv").addEventListener("click", doExportSegmentsCSV);
+  $("btn-exp-seg-md").addEventListener("click", doExportSegmentsMarkdown);
+  $("btn-exp-mat-doc-csv").addEventListener("click", doExportCodeDocMatrixCSV);
+  $("btn-exp-mat-cooc-csv").addEventListener("click", doExportCoocMatrixCSV);
+  $("btn-exp-cb-md").addEventListener("click", doExportCodebookMarkdown);
+  $("btn-exp-cb-json").addEventListener("click", doExportCodebookJSON);
+  $("btn-exp-cb-qdc").addEventListener("click", doExportCodebookQDC);
+  $("btn-imp-cb-json").addEventListener("click", () => $("input-import-codebook-json").click());
+  $("btn-imp-cb-qdc").addEventListener("click", () => $("input-import-codebook-qdc").click());
+  $("input-import-codebook-json").addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    if (file) handleImportCodebookFile(file, "json");
+    e.target.value = "";
+  });
+  $("input-import-codebook-qdc").addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    if (file) handleImportCodebookFile(file, "qdc");
+    e.target.value = "";
   });
 
   // Code Picker

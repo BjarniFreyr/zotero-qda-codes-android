@@ -22,6 +22,13 @@
     </div>
     <div class="header-actions">
       <button id="btn-status-pill" class="status-pill hidden" title="Sync status"></button>
+      <button id="btn-export-menu" class="icon-btn" data-i18n-title="exportImportTitle" title="Export &amp; import" aria-label="Export and import">
+        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+          <polyline points="7 10 12 15 17 10"/>
+          <line x1="12" y1="15" x2="12" y2="3"/>
+        </svg>
+      </button>
       <button id="btn-sync" class="icon-btn" data-i18n-title="syncTitle" title="Sync with Zotero" aria-label="Sync">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
@@ -203,6 +210,44 @@
       </div>
       <div id="segments-list" class="card-list"></div>
     </section>
+
+    <!-- TAB 5: MATRICES -->
+    <section id="tab-matrices" class="tab-panel">
+      <div class="toolbar">
+        <div class="toolbar-row compact">
+          <div class="seg-bool-switch" style="flex: 1; display: flex;">
+            <button id="btn-mat-mode-doc" class="seg-bool-btn active" style="flex: 1;" data-i18n="matModeDoc">Code × Doc</button>
+            <button id="btn-mat-mode-cooc" class="seg-bool-btn" style="flex: 1;" data-i18n="matModeCooc">Co-occurrence</button>
+          </div>
+        </div>
+        <div class="toolbar-row compact">
+          <select id="mat-dim-select" class="select-input select-sm" aria-label="Matrix columns">
+            <option value="docs" data-i18n="matByDocuments">Columns: Documents</option>
+            <option value="collections" data-i18n="matByCollections">Columns: Collections</option>
+          </select>
+          <select id="mat-view-select" class="select-input select-sm" aria-label="Matrix view">
+            <option value="heatmap" data-i18n="matStyleHeatmap">View: Heatmap</option>
+            <option value="bubbles" data-i18n="matStyleBubbles">View: Bubbles</option>
+          </select>
+          <label id="mat-selected-only-wrap" class="toggle-inline hidden">
+            <input id="chk-mat-selected-only" type="checkbox" />
+            <span data-i18n="matSelectedOnly">Selected codes only</span>
+          </label>
+        </div>
+        <div class="toolbar-row compact">
+          <label class="toggle-inline">
+            <input id="chk-mat-include-subcodes" type="checkbox" checked />
+            <span data-i18n="includeSubcodes">Include subcodes</span>
+          </label>
+          <span id="mat-summary" class="count-pill"></span>
+          <div class="inline-actions">
+            <button id="btn-mat-copy-tsv" class="btn btn-ghost btn-xs" data-i18n="matCopyTsv">Copy TSV</button>
+            <button id="btn-mat-export-csv" class="btn btn-ghost btn-xs" data-i18n="matExportCsv">CSV</button>
+          </div>
+        </div>
+      </div>
+      <div id="matrix-container" class="matrix-container"></div>
+    </section>
   </main>
 
   <!-- Bottom Navigation Bar -->
@@ -222,6 +267,10 @@
     <button class="nav-item" data-tab="tab-segments">
       <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
       <span data-i18n="tabSegments">Segments</span>
+    </button>
+    <button class="nav-item" data-tab="tab-matrices">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+      <span data-i18n="tabMatrices">Matrices</span>
     </button>
   </nav>
 
@@ -370,6 +419,35 @@
       <div class="modal-actions">
         <button id="btn-code-meta-cancel" class="btn btn-ghost" data-i18n="cancelBtn">Cancel</button>
         <button id="btn-code-meta-save" class="btn btn-primary" data-i18n="saveBtn">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Export & Import Bottom Sheet -->
+  <div id="export-backdrop" class="sheet-backdrop hidden">
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="export-sheet-title">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h3 id="export-sheet-title" data-i18n="exportImportTitle">Export &amp; import</h3>
+        <button id="btn-export-close" class="icon-btn small" aria-label="Close">✕</button>
+      </div>
+      <div class="action-sheet-list">
+        <div class="export-group-title" data-i18n="expGroupSegments">Segments (current view)</div>
+        <button id="btn-exp-seg-csv" class="action-sheet-item">📊 <span data-i18n="expSegCsv">Export segments as CSV</span><span id="exp-seg-count" class="action-sheet-sub"></span></button>
+        <button id="btn-exp-seg-md" class="action-sheet-item">📝 <span data-i18n="expSegMd">Export segments as Markdown</span></button>
+
+        <div class="export-group-title" data-i18n="expGroupMatrices">Analytical matrices</div>
+        <button id="btn-exp-mat-doc-csv" class="action-sheet-item">⊞ <span data-i18n="expMatDocCsv">Export Code × Doc / Collection CSV</span></button>
+        <button id="btn-exp-mat-cooc-csv" class="action-sheet-item">⊠ <span data-i18n="expMatCoocCsv">Export Co-occurrence CSV</span></button>
+
+        <div class="export-group-title" data-i18n="expGroupCodebook">Codebook (desktop &amp; REFI-QDA compatible)</div>
+        <button id="btn-exp-cb-md" class="action-sheet-item">📄 <span data-i18n="expCbMd">Export Codebook as Markdown</span></button>
+        <button id="btn-exp-cb-json" class="action-sheet-item">💾 <span data-i18n="expCbJson">Export Codebook as JSON</span></button>
+        <button id="btn-exp-cb-qdc" class="action-sheet-item">🔗 <span data-i18n="expCbQdc">Export Codebook as REFI-QDA (.qdc)</span></button>
+        <button id="btn-imp-cb-json" class="action-sheet-item">📥 <span data-i18n="impCbJson">Import Codebook from JSON…</span></button>
+        <button id="btn-imp-cb-qdc" class="action-sheet-item">📥 <span data-i18n="impCbQdc">Import Codebook from REFI-QDA (.qdc)…</span></button>
+        <input id="input-import-codebook-json" type="file" accept="application/json,.json" class="hidden" />
+        <input id="input-import-codebook-qdc" type="file" accept=".qdc,application/xml,text/xml" class="hidden" />
       </div>
     </div>
   </div>

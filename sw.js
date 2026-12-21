@@ -1,4 +1,4 @@
-const CACHE_NAME = "qda-codes-android-v7";
+const CACHE_NAME = "qda-codes-android-v8";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -7,6 +7,7 @@ const APP_SHELL = [
   "./js/i18n.js",
   "./js/storage.js",
   "./js/qda-core.js",
+  "./js/qda-analytics.js",
   "./js/zotero-api.js",
   "./js/demo-data.js",
   "./js/app.js",

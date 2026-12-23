@@ -1,4 +1,5 @@
-const CACHE_NAME = "qda-codes-android-v10";
+const CACHE_PREFIX = "qda-codes-android-";
+const CACHE_NAME = CACHE_PREFIX + "v10";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -22,9 +23,10 @@ self.addEventListener("install", (event) => {
 });
 
 self.addEventListener("activate", (event) => {
+  // Other apps at this address have caches too: only the old ones of this app go.
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME).map((k) => caches.delete(k)))
     )
   );
   self.clients.claim();

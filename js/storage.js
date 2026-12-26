@@ -2,9 +2,10 @@
 // Includes offline Outbox queue (tag deltas + pending notes) and JSON backup helpers
 
 const DB_NAME = "qda_codes_zotero_android";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_LIBRARIES = "libraries";
 const STORE_OUTBOX = "outbox";
+const STORE_PAGES = "pages"; // a first download that has not ended
 const SETTINGS_KEY = "qda_codes_settings_v1";
 const CODEBOOK_KEY = "qda_codes_codebook_v1";
 const RECENT_KEY = "qda_codes_recent_v1";
@@ -25,8 +26,18 @@ function openDB() {
         if (!db.objectStoreNames.contains(STORE_OUTBOX)) {
           db.createObjectStore(STORE_OUTBOX, { keyPath: "libraryKey" });
         }
+        if (!db.objectStoreNames.contains(STORE_PAGES)) {
+          db.createObjectStore(STORE_PAGES, { keyPath: ["libraryKey", "start"] });
+        }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        // Another window with a newer version of the app must not wait for this one
+        req.result.onversionchange = () => {
+          req.result.close();
+          dbPromise = null;
+        };
+        resolve(req.result);
+      };
       req.onerror = () => {
         dbPromise = null;
         reject(req.error);
@@ -35,6 +46,8 @@ function openDB() {
   }
   return dbPromise;
 }
+
+const pagesOf = (libraryKey) => IDBKeyRange.bound([libraryKey, 0], [libraryKey, Infinity]);
 
 export function emptyOutbox(libraryKey) {
   return {
@@ -219,6 +232,39 @@ export const Storage = {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
+  },
+
+  // The pages of a first download, each with where it begins
+  pages: {
+    async load(libraryKey) {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const req = db.transaction(STORE_PAGES, "readonly").objectStore(STORE_PAGES).getAll(pagesOf(libraryKey));
+        req.onsuccess = () => resolve(req.result.map((p) => [p.start, p.items]));
+        req.onerror = () => reject(req.error);
+      });
+    },
+
+    async save(libraryKey, start, items) {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_PAGES, "readwrite");
+        tx.objectStore(STORE_PAGES).put({ libraryKey, start, items });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+      });
+    },
+
+    async clear(libraryKey) {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_PAGES, "readwrite");
+        tx.objectStore(STORE_PAGES).delete(pagesOf(libraryKey));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
   },
 
   async loadOutbox(libraryKey) {

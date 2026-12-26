@@ -118,6 +118,9 @@ const state = {
   // Sync / network state
   online: navigator.onLine !== false,
   syncing: false,
+  syncMessage: "",
+  syncAbort: null,
+  lastSyncError: "",
   flushing: false,
   lastAutoCheckAt: 0
 };
@@ -772,6 +775,7 @@ function annotationsInActiveDocs() {
 
 function setSyncingUI(flag, message = "", silent = false) {
   state.syncing = flag;
+  state.syncMessage = flag ? message || t("syncing") : "";
   $("btn-sync").classList.toggle("spinning", flag);
   if (!silent) {
     $("sync-banner").classList.toggle("hidden", !flag);
@@ -781,8 +785,33 @@ function setSyncingUI(flag, message = "", silent = false) {
   }
 }
 
+function progressVars(vars = {}) {
+  const locale = getLanguage() === "pt" ? "pt-BR" : "en-US";
+  const out = Object.fromEntries(Object.entries(vars).map(([k, v]) => [k, Number(v).toLocaleString(locale)]));
+  if (vars.total) out.percent = Math.floor((vars.done / vars.total) * 100);
+  return out;
+}
+
+function showSyncProgress(message) {
+  state.syncMessage = message;
+  $("sync-banner-text").textContent = message;
+}
+
+// What is being synced is of a library that is no longer the one in use
+function cancelSync() {
+  state.syncAbort?.abort();
+  state.syncAbort = null;
+  setSyncingUI(false);
+}
+
 async function performSync({ full = false, silent = false } = {}) {
-  if (state.syncing) return;
+  if (state.syncing) {
+    if (!silent) {
+      $("sync-banner").classList.remove("hidden");
+      $("sync-banner-text").textContent = state.syncMessage;
+    }
+    return;
+  }
   if (state.settings.demoMode) {
     if (!silent) showToast(t("demoNoSync"));
     return;
@@ -814,27 +843,38 @@ async function performSync({ full = false, silent = false } = {}) {
     }
   }
 
-  setSyncingUI(true, full ? t("resyncing") : t("syncingZotero"), silent);
+  if (state.syncing) return; // another one began while this one asked
+
+  // A first download is long: it is always shown, whoever began it
+  const quiet = silent && !full && state.cache?.lastVersion > 0;
+  const abort = new AbortController();
+  state.syncAbort = abort;
+  setSyncingUI(true, full ? t("resyncing") : t("syncingZotero"), quiet);
 
   try {
-    const { record, changedAnnotationCount } = await client.syncLibrary(
+    const patient = new ZoteroApiClient(state.settings.apiKey, { signal: abort.signal, patient: true });
+    const { record, changedAnnotationCount } = await patient.syncLibrary(
       state.settings.activeLibraryKey,
       full ? null : state.cache,
-      (msg) => {
-        if (!silent) $("sync-banner-text").textContent = msg;
+      (key, vars) => {
+        if (state.syncAbort === abort) showSyncProgress(t(key, progressVars(vars)));
       },
-      prefix()
+      prefix(),
+      Storage.pages
     );
+    if (state.syncAbort !== abort) return;
 
     reapplyOutboxToCache(record);
     state.cache = record;
     mergeSyncNotesIntoState(record.syncNotes);
     await Storage.saveLibraryCache(record);
+    await Storage.pages.clear(record.libraryKey);
+    state.lastSyncError = "";
     rebuildIndexes();
     renderActiveTab();
     renderHeader();
 
-    if (!silent) {
+    if (!quiet) {
       showToast(t("syncedToast", { anns: record.annotations.length, codes: allCodes().length }));
     } else if (changedAnnotationCount > 0) {
       showToast(
@@ -845,11 +885,18 @@ async function performSync({ full = false, silent = false } = {}) {
       );
     }
   } catch (err) {
+    if (state.syncAbort !== abort) return;
     console.error(err);
-    if (!silent) showToast(err.message || t("syncFailed"), 4000);
+    const message = err.message || t("syncFailed");
+    // One that goes on by itself says the same thing only once
+    if (!silent || (!quiet && message !== state.lastSyncError)) showToast(message, 4000);
+    state.lastSyncError = message;
   } finally {
-    setSyncingUI(false, "", silent);
-    renderStatusPill();
+    if (state.syncAbort === abort) {
+      state.syncAbort = null;
+      setSyncingUI(false, "", quiet);
+      renderStatusPill();
+    }
   }
 }
 
@@ -929,6 +976,7 @@ async function startDemoMode() {
 }
 
 async function loadActiveLibraryAndShow(shouldSync) {
+  cancelSync();
   const libKey = state.settings.activeLibraryKey;
   state.cache = await Storage.loadLibraryCache(libKey);
   state.outbox = await Storage.loadOutbox(libKey);
@@ -1344,7 +1392,11 @@ function exportBackupJson() {
 }
 
 async function importBackupJson(file) {
-  if (!file || !state.cache) return;
+  if (!file) return;
+  if (!state.cache) {
+    showToast(t("backupNeedsLibrary"), 5000);
+    return;
+  }
   try {
     const text = await file.text();
     const data = JSON.parse(text);
@@ -3620,10 +3672,15 @@ function wireEvents() {
   });
   $("btn-disconnect").addEventListener("click", async () => {
     if (!confirm(t("disconnectConfirm"))) return;
-    if (state.cache?.libraryKey) await Storage.deleteLibraryCache(state.cache.libraryKey);
+    // The key goes first: closing the question gives the focus back, which would begin another sync
+    const libraryKey = state.settings.activeLibraryKey;
+    const cachedKey = state.cache?.libraryKey;
     Storage.clearCredentials();
     state.settings = Storage.getSettings();
+    cancelSync();
     state.cache = null;
+    await Storage.pages.clear(libraryKey);
+    if (cachedKey) await Storage.deleteLibraryCache(cachedKey);
     state.outbox = emptyOutbox("");
     setupAutoSync();
     closeSettings();

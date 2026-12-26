@@ -4,6 +4,8 @@ A mobile-first companion app for **Android** (phones, tablets, and browsers) bui
 
 Because Zotero for Android does not support plugins, this app connects directly to your library through the **Zotero Web API v3** and reads/writes standard Zotero tags starting with `cod:` (e.g. `cod:theme/subtheme`) on native Zotero annotations. Everything you code on Android syncs automatically to Zotero desktop — and vice versa.
 
+> **How it was made:** the author decided what the app should do and tested it on their own devices. The code was written by AI: almost all of it by [Gemini](https://gemini.google.com/), from Google, and a smaller part with [Claude Code](https://claude.com/claude-code), from Anthropic.
+
 ## Features
 
 - **Code tab (fast post-reading workflow):** lists your newest annotations with filters for **Uncoded**, **All recent**, **Coded**, and by document. Includes a 1-tap **↻** button on each card to reapply the last code used (mobile equivalent of `Ctrl+Shift+D`) and multi-select batch coding.
@@ -47,4 +49,4 @@ It prints both the local PC address (`http://localhost:8080`) and your local Wi-
 
 ## License
 
-MIT
+[MIT](LICENSE)
